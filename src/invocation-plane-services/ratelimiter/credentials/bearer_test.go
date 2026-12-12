@@ -72,6 +72,40 @@ func TestBearerTokenCredentials(t *testing.T) {
 	assert.Equal(t, "Bearer "+updatedToken, metadata["authorization"])
 }
 
+func TestBearerTokenCredentialsRemoveAndRecreate(t *testing.T) {
+	dir := t.TempDir()
+	secretsPath := filepath.Join(dir, "test-secrets.json")
+	tokenKey := "test_api_token"
+
+	err := writeSecretsFile(secretsPath, tokenKey, "initial-token-value")
+	require.NoError(t, err)
+
+	creds, err := NewBearerTokenCredentials(secretsPath, tokenKey, true)
+	require.NoError(t, err)
+	defer creds.Close()
+
+	// Remove the file and let the watcher handle the Remove before it is recreated
+	require.NoError(t, os.Remove(secretsPath))
+	time.Sleep(100 * time.Millisecond)
+
+	err = writeSecretsFile(secretsPath, tokenKey, "recreated-token-value")
+	require.NoError(t, err)
+	time.Sleep(100 * time.Millisecond)
+
+	metadata, err := creds.GetRequestMetadata(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "Bearer recreated-token-value", metadata["authorization"])
+
+	// Later rotations must still be picked up
+	err = writeSecretsFile(secretsPath, tokenKey, "rotated-token-value")
+	require.NoError(t, err)
+	time.Sleep(100 * time.Millisecond)
+
+	metadata, err = creds.GetRequestMetadata(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "Bearer rotated-token-value", metadata["authorization"])
+}
+
 func TestNewBearerTokenCredentialsError(t *testing.T) {
 	// Test with non-existent file
 	_, err := NewBearerTokenCredentials("/non/existent/path.json", "token_key", false)

@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 
@@ -110,7 +111,10 @@ func (c *BearerTokenCredentials) startFileWatcher() error {
 		return err
 	}
 
-	if err := watcher.Add(c.secretsPath); err != nil {
+	// Watch the parent directory so the watch survives the file (or its symlink target) being replaced
+	secretsPath := filepath.Clean(c.secretsPath)
+	realPath, _ := filepath.EvalSymlinks(secretsPath)
+	if err := watcher.Add(filepath.Dir(secretsPath)); err != nil {
 		zap.L().Error("Bearer token file watch failed",
 			zap.String("secrets-file", c.secretsPath),
 			zap.Error(err))
@@ -134,11 +138,11 @@ func (c *BearerTokenCredentials) startFileWatcher() error {
 				zap.L().Debug("Received file watcher event",
 					zap.String("secrets-file", event.Name),
 					zap.Any("op", event.Op.String()))
-				if !event.Op.Has(fsnotify.Write) {
-					// In the case of any other events, file gets removed from the watcher. Add it again to continue receiving changes to the credentials file
-					// See https://github.com/fsnotify/fsnotify/issues/363#issuecomment-993622433
-					watcher.Add(event.Name)
+				currentPath, _ := filepath.EvalSymlinks(secretsPath)
+				if filepath.Clean(event.Name) != secretsPath && (currentPath == "" || currentPath == realPath) {
+					continue
 				}
+				realPath = currentPath
 				zap.L().Debug("File write detected, updating token")
 				// Update token if file changed
 				if token, err := ReadTokenFromFile(c.secretsPath, c.tokenKey); err == nil {
