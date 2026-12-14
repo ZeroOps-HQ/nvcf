@@ -126,7 +126,8 @@ func (c *BearerTokenCredentials) startFileWatcher() error {
 	// Watch the parent directory so the watch survives the file (or its symlink target) being replaced
 	secretsPath := filepath.Clean(c.secretsPath)
 	secretsDir := filepath.Dir(secretsPath)
-	realPath, _ := filepath.EvalSymlinks(secretsPath)
+	// The target can be removed after the initial read, in which case the watcher retries until it resolves
+	realPath, resolveErr := filepath.EvalSymlinks(secretsPath)
 	if err := watcher.Add(secretsDir); err != nil {
 		zap.L().Error("Bearer token file watch failed",
 			zap.String("secrets-file", c.secretsPath),
@@ -178,6 +179,9 @@ func (c *BearerTokenCredentials) startFileWatcher() error {
 		secretsDirWatched := true
 		// retry fires while the configured path does not resolve or a directory watch must be added again
 		var retry <-chan time.Time
+		if resolveErr != nil {
+			retry = time.After(targetWatchRetryInterval)
+		}
 		reload := func() {
 			if token, err := ReadTokenFromFile(c.secretsPath, c.tokenKey); err == nil {
 				c.updateToken(token)

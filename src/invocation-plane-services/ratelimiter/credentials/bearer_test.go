@@ -202,6 +202,34 @@ func TestBearerTokenCredentialsSymlinkTargetDirRecreate(t *testing.T) {
 	requireEventualToken(t, creds, "rotated-token-value")
 }
 
+func TestBearerTokenCredentialsSymlinkTargetMissingAtWatchStart(t *testing.T) {
+	linkDir := t.TempDir()
+	targetPath := filepath.Join(t.TempDir(), "current.json")
+	secretsPath := filepath.Join(linkDir, "test-secrets.json")
+	tokenKey := "test_api_token"
+
+	require.NoError(t, os.Symlink(targetPath, secretsPath))
+
+	// The token was read before the target went away, so the watcher starts on a link that does not resolve
+	creds := &BearerTokenCredentials{
+		skipSecurity: true,
+		secretsPath:  secretsPath,
+		tokenKey:     tokenKey,
+		watcherDone:  make(chan struct{}),
+	}
+	initialToken := "initial-token-value"
+	creds.token.Store(&initialToken)
+	require.NoError(t, creds.startFileWatcher())
+	t.Cleanup(func() { _ = creds.Close() })
+
+	require.NoError(t, writeSecretsFile(targetPath, tokenKey, "recreated-token-value"))
+	requireEventualToken(t, creds, "recreated-token-value")
+
+	// Later writes to the target must still be picked up
+	require.NoError(t, writeSecretsFile(targetPath, tokenKey, "rotated-token-value"))
+	requireEventualToken(t, creds, "rotated-token-value")
+}
+
 // newTestCredentials creates credentials whose watcher reports the path of every event it has handled
 func newTestCredentials(t *testing.T, secretsPath, tokenKey string) (*BearerTokenCredentials, <-chan string) {
 	t.Helper()
