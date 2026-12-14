@@ -140,6 +140,7 @@ func TestRateLimitService_IsRateLimited(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create rate limit service: %v", err)
 	}
+	t.Cleanup(rateLimitService.RateLimitCache.Stop)
 
 	ctx := context.Background()
 	ncaId := "test-nca-id"
@@ -222,9 +223,10 @@ func TestRateLimitService_IsRateLimitedSendsCallerAndOwner(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create rate limit service: %v", err)
 	}
+	t.Cleanup(rateLimitService.RateLimitCache.Stop)
 
 	ctx := context.Background()
-	result := rateLimitService.IsRateLimited(ctx, "test-nca-id", "test-function-id", "test-function-version-id", "test-subject", "test-owner-nca-id", true)
+	result :=rateLimitService.IsRateLimited(ctx, "test-nca-id", "test-function-id", "test-function-version-id", "test-subject", "test-owner-nca-id", true)
 	assert.True(t, result)
 
 	req := received.Load()
@@ -234,9 +236,15 @@ func TestRateLimitService_IsRateLimitedSendsCallerAndOwner(t *testing.T) {
 		assert.Equal(t, "test-owner-nca-id", req.OwnerNcaId)
 	}
 
-	// a denial for one caller must not be cached against another caller of the same account
-	other := ratelimit.CacheKey{"test-nca-id", "test-function-id", "test-function-version-id", "other-subject", "test-owner-nca-id"}
-	assert.Nil(t, rateLimitService.RateLimitCache.Get(other))
+	// the denial is cached under the exact caller and owner
+	own := ratelimit.CacheKey{"test-nca-id", "test-function-id", "test-function-version-id", "test-subject", "test-owner-nca-id"}
+	assert.NotNil(t, rateLimitService.RateLimitCache.Get(own))
+
+	// a denial for one caller must not be cached against another caller or another owner account
+	otherSubject := ratelimit.CacheKey{"test-nca-id", "test-function-id", "test-function-version-id", "other-subject", "test-owner-nca-id"}
+	assert.Nil(t, rateLimitService.RateLimitCache.Get(otherSubject))
+	otherOwner := ratelimit.CacheKey{"test-nca-id", "test-function-id", "test-function-version-id", "test-subject", "other-owner-nca-id"}
+	assert.Nil(t, rateLimitService.RateLimitCache.Get(otherOwner))
 }
 
 func TestNoOpRateLimitService_IsRateLimited(t *testing.T) {

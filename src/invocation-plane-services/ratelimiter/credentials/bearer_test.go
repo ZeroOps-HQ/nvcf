@@ -84,26 +84,54 @@ func TestBearerTokenCredentialsRemoveAndRecreate(t *testing.T) {
 	require.NoError(t, err)
 	defer creds.Close()
 
-	// Remove the file and let the watcher handle the Remove before it is recreated
+	// Remove the file, then recreate it with a new token
 	require.NoError(t, os.Remove(secretsPath))
-	time.Sleep(100 * time.Millisecond)
 
 	err = writeSecretsFile(secretsPath, tokenKey, "recreated-token-value")
 	require.NoError(t, err)
-	time.Sleep(100 * time.Millisecond)
-
-	metadata, err := creds.GetRequestMetadata(context.Background())
-	require.NoError(t, err)
-	assert.Equal(t, "Bearer recreated-token-value", metadata["authorization"])
+	requireEventualToken(t, creds, "recreated-token-value")
 
 	// Later rotations must still be picked up
 	err = writeSecretsFile(secretsPath, tokenKey, "rotated-token-value")
 	require.NoError(t, err)
-	time.Sleep(100 * time.Millisecond)
+	requireEventualToken(t, creds, "rotated-token-value")
+}
 
-	metadata, err = creds.GetRequestMetadata(context.Background())
-	require.NoError(t, err)
-	assert.Equal(t, "Bearer rotated-token-value", metadata["authorization"])
+func TestBearerTokenCredentialsSymlinkTargetWrite(t *testing.T) {
+	tests := []struct {
+		name      string
+		targetDir func(t *testing.T, linkDir string) string
+	}{
+		{"target in same directory", func(t *testing.T, linkDir string) string { return linkDir }},
+		{"target in another directory", func(t *testing.T, linkDir string) string { return t.TempDir() }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			linkDir := t.TempDir()
+			targetPath := filepath.Join(tt.targetDir(t, linkDir), "current.json")
+			secretsPath := filepath.Join(linkDir, "test-secrets.json")
+			tokenKey := "test_api_token"
+
+			require.NoError(t, writeSecretsFile(targetPath, tokenKey, "initial-token-value"))
+			require.NoError(t, os.Symlink(targetPath, secretsPath))
+
+			creds, err := NewBearerTokenCredentials(secretsPath, tokenKey, true)
+			require.NoError(t, err)
+			defer creds.Close()
+
+			// Writing the target in place must reload the token
+			require.NoError(t, writeSecretsFile(targetPath, tokenKey, "updated-token-value"))
+			requireEventualToken(t, creds, "updated-token-value")
+		})
+	}
+}
+
+func requireEventualToken(t *testing.T, creds *BearerTokenCredentials, want string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		metadata, err := creds.GetRequestMetadata(context.Background())
+		return err == nil && metadata["authorization"] == "Bearer "+want
+	}, 5*time.Second, 10*time.Millisecond)
 }
 
 func TestNewBearerTokenCredentialsError(t *testing.T) {

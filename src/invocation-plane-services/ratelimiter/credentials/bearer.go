@@ -113,14 +113,44 @@ func (c *BearerTokenCredentials) startFileWatcher() error {
 
 	// Watch the parent directory so the watch survives the file (or its symlink target) being replaced
 	secretsPath := filepath.Clean(c.secretsPath)
+	secretsDir := filepath.Dir(secretsPath)
 	realPath, _ := filepath.EvalSymlinks(secretsPath)
-	if err := watcher.Add(filepath.Dir(secretsPath)); err != nil {
+	if err := watcher.Add(secretsDir); err != nil {
 		zap.L().Error("Bearer token file watch failed",
 			zap.String("secrets-file", c.secretsPath),
 			zap.Error(err))
 		watcher.Close()
 		return err
 	}
+
+	// Also watch the directory of the resolved file so in-place writes to a symlink target
+	// outside the configured directory are seen. Only the watcher goroutine calls this after setup.
+	targetDir := ""
+	watchTargetDir := func(path string) {
+		dir := ""
+		if path != "" && filepath.Dir(path) != secretsDir {
+			dir = filepath.Dir(path)
+		}
+		if dir == targetDir {
+			return
+		}
+		if targetDir != "" {
+			_ = watcher.Remove(targetDir)
+		}
+		targetDir = ""
+		if dir == "" {
+			return
+		}
+		if err := watcher.Add(dir); err != nil {
+			zap.L().Error("Bearer token target directory watch failed",
+				zap.String("secrets-file", c.secretsPath),
+				zap.String("target-dir", dir),
+				zap.Error(err))
+			return
+		}
+		targetDir = dir
+	}
+	watchTargetDir(realPath)
 
 	zap.L().Info("Bearer token file watcher setup complete",
 		zap.String("secrets-file", c.secretsPath),
@@ -138,11 +168,15 @@ func (c *BearerTokenCredentials) startFileWatcher() error {
 				zap.L().Debug("Received file watcher event",
 					zap.String("secrets-file", event.Name),
 					zap.Any("op", event.Op.String()))
+				// Reload on events for the configured path or its resolved target, or when the target changed
 				currentPath, _ := filepath.EvalSymlinks(secretsPath)
-				if filepath.Clean(event.Name) != secretsPath && (currentPath == "" || currentPath == realPath) {
+				eventPath := filepath.Clean(event.Name)
+				targetChanged := currentPath != "" && currentPath != realPath
+				if eventPath != secretsPath && eventPath != realPath && !targetChanged {
 					continue
 				}
 				realPath = currentPath
+				watchTargetDir(currentPath)
 				zap.L().Debug("File write detected, updating token")
 				// Update token if file changed
 				if token, err := ReadTokenFromFile(c.secretsPath, c.tokenKey); err == nil {
