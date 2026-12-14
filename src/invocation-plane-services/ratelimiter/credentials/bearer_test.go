@@ -126,6 +126,53 @@ func TestBearerTokenCredentialsSymlinkTargetWrite(t *testing.T) {
 	}
 }
 
+func TestBearerTokenCredentialsSymlinkTargetRecreate(t *testing.T) {
+	linkDir := t.TempDir()
+	targetPath := filepath.Join(t.TempDir(), "current.json")
+	secretsPath := filepath.Join(linkDir, "test-secrets.json")
+	tokenKey := "test_api_token"
+
+	require.NoError(t, writeSecretsFile(targetPath, tokenKey, "initial-token-value"))
+	require.NoError(t, os.Symlink(targetPath, secretsPath))
+
+	creds, err := NewBearerTokenCredentials(secretsPath, tokenKey, true)
+	require.NoError(t, err)
+	defer creds.Close()
+
+	// Let the watcher handle the deletion before the target comes back
+	require.NoError(t, os.Remove(targetPath))
+	require.NoError(t, SyncFS())
+	time.Sleep(200 * time.Millisecond)
+
+	require.NoError(t, writeSecretsFile(targetPath, tokenKey, "recreated-token-value"))
+	requireEventualToken(t, creds, "recreated-token-value")
+}
+
+func TestBearerTokenCredentialsSymlinkRetarget(t *testing.T) {
+	linkDir := t.TempDir()
+	targetA := filepath.Join(t.TempDir(), "current.json")
+	targetB := filepath.Join(t.TempDir(), "current.json")
+	secretsPath := filepath.Join(linkDir, "test-secrets.json")
+	tokenKey := "test_api_token"
+
+	require.NoError(t, writeSecretsFile(targetA, tokenKey, "token-a"))
+	require.NoError(t, writeSecretsFile(targetB, tokenKey, "token-b"))
+	require.NoError(t, os.Symlink(targetA, secretsPath))
+
+	creds, err := NewBearerTokenCredentials(secretsPath, tokenKey, true)
+	require.NoError(t, err)
+	defer creds.Close()
+
+	// Point the link at a target in another directory
+	require.NoError(t, os.Remove(secretsPath))
+	require.NoError(t, os.Symlink(targetB, secretsPath))
+	requireEventualToken(t, creds, "token-b")
+
+	// Writing the new target in place must reload the token
+	require.NoError(t, writeSecretsFile(targetB, tokenKey, "updated-token-b"))
+	requireEventualToken(t, creds, "updated-token-b")
+}
+
 func requireEventualToken(t *testing.T, creds *BearerTokenCredentials, want string) {
 	t.Helper()
 	require.Eventually(t, func() bool {
