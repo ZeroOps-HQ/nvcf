@@ -25,6 +25,7 @@ import (
 	"sync/atomic"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/sirupsen/logrus"
 )
 
@@ -103,7 +104,7 @@ func bypassesTokenGuard(path string) bool { return unauthenticatedPaths[path] }
 // silently becomes a no-op when misconfigured is the wrong shape: any future
 // caller that builds a guard without going through main() would open the API
 // and nothing would say so. Fail closed, and say why in the log.
-func tokenGuard(mode AuthMode, token string, log *logrus.Logger) func(http.Handler) http.Handler {
+func tokenGuard(mode AuthMode, token string, log *logrus.Logger, checkPrep func(*http.Request) bool) func(http.Handler) http.Handler {
 	if mode == AuthDisabled {
 		return nil
 	}
@@ -123,6 +124,9 @@ func tokenGuard(mode AuthMode, token string, log *logrus.Logger) func(http.Handl
 				return
 			}
 			result := checkToken(r, token)
+			if result == authInvalid && checkPrep != nil && checkPrep(r) {
+				result = authOK
+			}
 			metrics.AgentAuthTotal.WithLabelValues(result).Inc()
 			if result == authOK {
 				next.ServeHTTP(w, r)
@@ -142,7 +146,7 @@ func tokenGuard(mode AuthMode, token string, log *logrus.Logger) func(http.Handl
 			}
 			entry.Warn("Rejected unauthenticated request")
 			w.Header().Set("WWW-Authenticate", "Bearer")
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			fail(w, http.StatusUnauthorized, codeUnauthorized, report.Msg("unauthorized"))
 		})
 	}
 }
@@ -158,7 +162,7 @@ func denyAll(next http.Handler) http.Handler {
 		}
 		metrics.AgentAuthTotal.WithLabelValues(authMissing).Inc()
 		w.Header().Set("WWW-Authenticate", "Bearer")
-		http.Error(w, "unauthorized: agent has no token configured", http.StatusUnauthorized)
+		fail(w, http.StatusUnauthorized, codeUnauthorized, report.Msg("unauthorized: agent has no token configured"))
 	})
 }
 

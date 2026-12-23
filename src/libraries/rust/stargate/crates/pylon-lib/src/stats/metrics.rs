@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -91,6 +92,11 @@ macro_rules! metrics {
         pub struct PylonMetrics {
             registry: Arc<Registry>,
             tls_identity: Arc<TlsIdentityStatus>,
+            /// Per router label: its registration stream tasks and the models
+            /// it has status series for. A router that leaves and rejoins the
+            /// topology runs a new task while its old one still drains, so its
+            /// series go only when its last task ends.
+            router_series: parking_lot::Mutex<HashMap<String, RouterSeries>>,
             $($($field: metric_type!($kind),)*)*
         }
 
@@ -108,6 +114,7 @@ macro_rules! metrics {
                 let metrics = Arc::new(Self {
                     registry,
                     tls_identity: TlsIdentityStatus::new(),
+                    router_series: parking_lot::Mutex::default(),
                     $($($field,)*)*
                 });
                 for outcome in TlsReloadOutcome::ALL {
@@ -115,6 +122,12 @@ macro_rules! metrics {
                         .with_label_values(&[SERVER_IDENTITY_MATERIAL, outcome.as_str()])
                         .inc_by(0);
                 }
+                metrics.watch_stargates_timeouts_total
+                    .with_label_values::<&str>(&[])
+                    .inc_by(0);
+                metrics.registration_ack_timeouts_total
+                    .with_label_values::<&str>(&[])
+                    .inc_by(0);
                 Ok(metrics)
             }
         }
@@ -127,8 +140,11 @@ macro_rules! metrics {
 metrics! {
     process {
         plain_gauge target_info("target_info", "Target metadata", ["service_version", "service_name", "commit"]);
+        gauge build_info("build_info", "Build version and commit of the running binary; the value is always 1", ["version", "revision"]);
         gauge registration_stream_connected("registration_stream_connected", "Binary gauge: 1 when a stargate registration stream is connected", ["router"]);
         gauge reverse_tunnel_connected("reverse_tunnel_connected", "Binary gauge: 1 when a reverse QUIC tunnel is connected to a stargate router", ["router"]);
+        counter watch_stargates_timeouts_total("watch_stargates_timeouts_total", "Total stargate discovery watches reconnected because they sent nothing within the watch idle timeout", []);
+        counter registration_ack_timeouts_total("registration_ack_timeouts_total", "Total stargate registration streams reconnected because the router sent no ack within the registration ack timeout", []);
         counter tls_reloads_total("tls_reloads_total", "TLS material reload attempts by material type and result", ["material_type", "result"]);
         gauge tls_certificate_expiry_seconds("tls_certificate_expiry_seconds", "Unix timestamp when the active TLS certificate expires", ["material_type"]);
     }
@@ -218,7 +234,27 @@ macro_rules! metric_observer {
     };
 }
 
+/// What Pylon tracks for one router label: its registration stream tasks and
+/// the models it has status series for.
+#[derive(Debug, Default)]
+struct RouterSeries {
+    tasks: usize,
+    models: BTreeSet<String>,
+}
+
 impl PylonMetrics {
+    pub(crate) fn observe_watch_stargates_timeout(&self) {
+        self.watch_stargates_timeouts_total
+            .with_label_values::<&str>(&[])
+            .inc();
+    }
+
+    pub(crate) fn observe_registration_ack_timeout(&self) {
+        self.registration_ack_timeouts_total
+            .with_label_values::<&str>(&[])
+            .inc();
+    }
+
     pub fn observe_server_identity_reload(&self, outcome: TlsReloadOutcome) {
         self.tls_reloads_total
             .with_label_values(&[SERVER_IDENTITY_MATERIAL, outcome.as_str()])
@@ -256,7 +292,12 @@ impl PylonMetrics {
         String::from_utf8(buffer).map_err(Into::into)
     }
 
+    /// Publishes the build identity as `pylon_build_info` and as the OpenTelemetry-style
+    /// `target_info` that existing readers query.
     pub fn observe_target_info(&self, service_version: &str, service_name: &str, commit: &str) {
+        self.build_info
+            .with_label_values(&[service_version, commit])
+            .set(1);
         self.target_info
             .with_label_values(&[service_version, service_name, commit])
             .set(1);
@@ -386,9 +427,55 @@ impl PylonMetrics {
                 .with_label_values(&[router_addr, model_id, label])
                 .set(value);
         }
+        if let Some(series) = self.router_series.lock().get_mut(router_addr)
+            && !series.models.contains(model_id)
+        {
+            series.models.insert(model_id.to_owned());
+        }
+    }
+
+    pub(crate) fn begin_router_task(&self, router_addr: &str) {
+        self.router_series
+            .lock()
+            .entry(router_addr.to_owned())
+            .or_default()
+            .tasks += 1;
+    }
+
+    /// Ends one registration stream task of a router. When it was the
+    /// router's last, removes all of the router's series: its connection
+    /// gauges and the status of every model it advertised from any task.
+    pub(crate) fn end_router_task(&self, router_addr: &str) {
+        // Held until the series are gone, so a task that rejoins meanwhile waits
+        // in `begin_router_task` and keeps the gauges it sets afterwards.
+        let mut routers = self.router_series.lock();
+        let series = match routers.get_mut(router_addr) {
+            Some(series) if series.tasks > 1 => {
+                series.tasks -= 1;
+                return;
+            }
+            Some(_) => routers.remove(router_addr).unwrap_or_default(),
+            None => return,
+        };
+        let _ = self
+            .registration_stream_connected
+            .remove_label_values(&[router_addr]);
+        let _ = self
+            .reverse_tunnel_connected
+            .remove_label_values(&[router_addr]);
+        for model_id in &series.models {
+            self.remove_model_status_series(router_addr, model_id);
+        }
     }
 
     pub(crate) fn remove_model_advertised_status(&self, router_addr: &str, model_id: &str) {
+        self.remove_model_status_series(router_addr, model_id);
+        if let Some(series) = self.router_series.lock().get_mut(router_addr) {
+            series.models.remove(model_id);
+        }
+    }
+
+    fn remove_model_status_series(&self, router_addr: &str, model_id: &str) {
         for status in ["active", "inactive", "unknown"] {
             let _ = self
                 .advertised_status
@@ -617,8 +704,9 @@ const DURATION_BUCKETS: &[f64] = &[
 const REQUEST_DURATION_BUCKETS: &[f64] = &[
     0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
 ];
+// The 0 bound separates replies with no output from 1-token replies.
 const TOKEN_BUCKETS: &[f64] = &[
-    1.0, 2.5, 5.0, 7.5, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1_000.0, 2_500.0,
+    0.0, 1.0, 2.5, 5.0, 7.5, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1_000.0, 2_500.0,
     5_000.0, 7_500.0, 10_000.0, 25_000.0, 50_000.0, 75_000.0, 100_000.0, 250_000.0, 500_000.0,
 ];
 const CALIBRATION_BUCKETS: &[f64] = &[
@@ -674,7 +762,7 @@ impl CanaryPhase {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CanaryResult {
-    /// The canary completed within its limits.
+    /// The canary completed with output and `[DONE]`.
     Passed,
     /// Recent request progress on the model made the canary unnecessary.
     SkippedRecentProgress,
@@ -946,6 +1034,7 @@ mod tests {
         assert_metrics(
             &metrics,
             &[
+                r#"pylon_build_info{revision="abc123",version="0.1.0"} 1"#,
                 r#"target_info{commit="abc123",service_name="pylon",service_version="0.1.0"} 1"#,
                 r#"pylon_registration_stream_connected{router="router-a"} 1"#,
                 r#"pylon_reverse_tunnel_connected{router="router-a"} 1"#,
@@ -1107,6 +1196,33 @@ mod tests {
                 r#"pylon_request_output_tokens_count{model="model-a",routing_key="rk-a",status="complete"} 1"#,
             ],
         );
+    }
+
+    #[test]
+    fn output_token_histogram_separates_zero_from_one_token() {
+        let labels = r#"model="model-a",routing_key="rk-a",status="complete""#;
+        // (output tokens, expected le="0" count, expected le="1" count)
+        for (output_tokens, zero_bucket, one_bucket) in [(0, 1, 1), (1, 0, 1)] {
+            let metrics = PylonMetrics::new().expect("metrics should initialize");
+            let runtime_state = metrics_runtime(metrics.clone());
+            runtime_state.transition_request_observation(observation(
+                "req-1",
+                RequestObservationState::Complete,
+                11,
+                output_tokens,
+            ));
+            assert_metrics(
+                &metrics,
+                &[
+                    &format!(
+                        r#"pylon_request_output_tokens_bucket{{{labels},le="0"}} {zero_bucket}"#
+                    ),
+                    &format!(
+                        r#"pylon_request_output_tokens_bucket{{{labels},le="1"}} {one_bucket}"#
+                    ),
+                ],
+            );
+        }
     }
 
     #[test]

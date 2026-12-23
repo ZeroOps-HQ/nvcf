@@ -25,6 +25,8 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelid"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 )
 
 // The sharing keys of the fixtures: the NGC artifact the function's init
@@ -879,7 +881,7 @@ func TestModelVolume_RecentFailureLeavesPodAlone(t *testing.T) {
 	kc := fake.NewSimpleClientset()
 	m, _ := mvMutatorReader(t, modelvolume.ModeBlock, "", election.RoleFollower, kc)
 	uri := scoped("sr-fn", ngcFunctionKey)
-	if err := m.ModelVolume.RecordFailure(context.Background(), uri, "copy failed"); err != nil {
+	if err := m.ModelVolume.RecordFailure(context.Background(), uri, report.Msg("copy failed")); err != nil {
 		t.Fatal(err)
 	}
 	pod := ngcFunctionPod()
@@ -940,7 +942,8 @@ func TestCacheVolume_FirstPodMarkedForCapture(t *testing.T) {
 	}
 	v := viewMV(pod, patches)
 	curi := v.annotations[CacheURIAnnotation]
-	if v.labels[CacheCaptureLabel] != "true" || !strings.HasPrefix(curi, "cache://") || strings.Contains(strings.TrimPrefix(curi, "cache://"), "/") ||
+	config, _ := m.SpecCacheURI(pod)
+	if v.labels[CacheCaptureLabel] != "true" || curi != scoped(pod.Namespace, config) ||
 		v.labels[modelvolume.CacheKeyLabel] != modelvolume.Key(curi) || v.annotations[modelvolume.CacheOrdinalAnnotation] != "1" || v.annotations[modelvolume.CacheGroupSizeAnnotation] != "2" ||
 		v.annotations[CacheVolumeAnnotation] != cacheDirVolumeName || v.annotations[CacheSubpathAnnotation] != "cache" {
 		t.Errorf("rank stamps: the set identity has no ordinal, the ordinal and the StatefulSet's replica count are stamped: labels=%v ann=%v", v.labels, v.annotations)
@@ -980,6 +983,7 @@ func TestCacheVolume_SeedKeepsOwnersOfSetsThatKeptThem(t *testing.T) {
 		pod := ngcFunctionPod()
 		pod.Name = "mini-service-kimi-k3-0"
 		curi, _ := m.cacheURI(pod)
+		curi = scoped(pod.Namespace, curi)
 		cpv := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "pv-cache",
 			Labels: map[string]string{modelvolume.CacheLabel: modelvolume.Key(curi), modelvolume.CompleteLabel: "true"}},
 			Spec: corev1.PersistentVolumeSpec{Capacity: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
@@ -1029,6 +1033,7 @@ func TestCacheVolume_CompleteSeedsCachedir(t *testing.T) {
 	pod := ngcFunctionPod()
 	pod.Name = "mini-service-kimi-k3-0"
 	curi, ok := m.cacheURI(pod)
+	curi = scoped(pod.Namespace, curi)
 	if !ok {
 		t.Fatal("cache uri")
 	}
@@ -1144,6 +1149,7 @@ func TestModelVolume_EngineNGCDownload_FirstPodCapturedAfterReady(t *testing.T) 
 	kc := fake.NewSimpleClientset()
 	m, _ := mvMutatorReader(t, modelvolume.ModeBlock, modelvolume.ReaderPVC, election.RoleLeader, kc)
 	pod := kimiEnginePod()
+	m.Kube = singleRankController(pod)
 	patches, err := m.Mutate(context.Background(), pod)
 	if err != nil {
 		t.Fatal(err)
@@ -1221,8 +1227,8 @@ func TestModelVolume_EngineNGCDownload_LaterPodReadsCapturedVolume(t *testing.T)
 // A chart that points HF_HOME at the model directory (the nemoton-3-omni
 // dynamo chart) makes transformers write trust_remote_code modules into
 // $HF_HOME/modules, which is the read-only shared volume for every
-// reader. The webhook moves that cache next to the other per-pod caches;
-// a chart that set HF_MODULES_CACHE itself is left alone.
+// reader. The webhook moves that cache into the cachedir volume, beside
+// the captured subtree; a chart that set HF_MODULES_CACHE itself is left alone.
 func TestModelVolume_HFHomeOnLanding_ModulesCacheMovedOffVolume(t *testing.T) {
 	kc := fake.NewSimpleClientset()
 	m, _ := mvMutatorReader(t, modelvolume.ModeBlock, modelvolume.ReaderPVC, election.RoleFollower, kc)
@@ -1233,7 +1239,7 @@ func TestModelVolume_HFHomeOnLanding_ModulesCacheMovedOffVolume(t *testing.T) {
 		t.Fatal(err)
 	}
 	v := viewMV(pod, patches)
-	if v.env["HF_MODULES_CACHE"] != "/opt/nvsnap/cache/hf_modules" {
+	if v.env["HF_MODULES_CACHE"] != "/opt/nvsnap/hf_modules" {
 		t.Errorf("HF_MODULES_CACHE must leave the read-only landing, got %q (env %v)", v.env["HF_MODULES_CACHE"], v.env)
 	}
 	if v.env["HF_HOME"] != "" {
@@ -1297,7 +1303,7 @@ func TestModelVolume_DefaultHFCache_PinsHFHomeToLanding(t *testing.T) {
 	if !mounted {
 		t.Errorf("the model is not mounted at %s", modelid.NVSnapHFHome)
 	}
-	if v.env["HF_MODULES_CACHE"] != "/opt/nvsnap/cache/hf_modules" {
+	if v.env["HF_MODULES_CACHE"] != "/opt/nvsnap/hf_modules" {
 		t.Errorf("a pinned HF_HOME is on the read-only landing; HF_MODULES_CACHE must leave it, got %q", v.env["HF_MODULES_CACHE"])
 	}
 
@@ -1731,6 +1737,7 @@ func TestCacheVolume_RefreshedGenerationGetsItsOwnView(t *testing.T) {
 	probe := ngcFunctionPod()
 	probe.Name = "mini-service-kimi-k3-0"
 	curi, ok := m.cacheURI(probe)
+	curi = scoped(probe.Namespace, curi)
 	if !ok {
 		t.Fatal("cache uri")
 	}

@@ -118,8 +118,8 @@ func TestGroupSizeWithoutCacheVolume(t *testing.T) {
 	if n := (&Mutator{Kube: kc}).groupSize(context.Background(), replica); n != 1 {
 		t.Errorf("independent replicas: group size %d, want 1", n)
 	}
-	if n := (&Mutator{}).groupSize(context.Background(), pod); n != 1 {
-		t.Errorf("no client: group size %d, want 1", n)
+	if n := (&Mutator{}).groupSize(context.Background(), pod); n != 0 {
+		t.Errorf("no client: group size %d, want unknown", n)
 	}
 }
 
@@ -196,7 +196,7 @@ func TestCRIUHasNoCachedirCapture(t *testing.T) {
 	m := &Mutator{CRIUCapture: true, CacheDir: "/opt/nvsnap"}
 	pod := gpuRank("engine-0", metav1.OwnerReference{Kind: "StatefulSet", Name: "engine"})
 	pod.Labels = map[string]string{CaptureLabel: "true"}
-	if p := m.cacheDirCapturePatches(pod); p != nil {
+	if p := m.cacheDirCapturePatches(context.Background(), pod); p != nil {
 		t.Errorf("cachedir capture under CRIU: %v", p)
 	}
 	if p, err := m.electionPatches(context.Background(), pod); p != nil || err != nil {

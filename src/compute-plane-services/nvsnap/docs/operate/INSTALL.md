@@ -41,7 +41,7 @@ is described in [ARCHITECTURE.md](../ARCHITECTURE.md#1-what-nvsnap-is-and-what-a
 | GPU nodes labelled `nvidia.com/gpu.present=true` (GPU Operator), `cloud.google.com/gke-gpu=true` (GKE) or `feature.node.kubernetes.io/pci-10de.present=true` (Node Feature Discovery) | The agent DaemonSet's node affinity (`agent.nodeAffinity`) |
 | An NVIDIA driver with the CUDA checkpoint driver API (`cuCheckpointProcess*`); for `criu`, major 610 or later and the same major on every GPU node, else every GPU pod gets the cachedir fallback (`agent.criuMinDriverMajor`; `clusterDriver.Gate`, `internal/agent/driver_gate.go`) | CRIU capture checkpoints GPU state through it |
 | containerd (default) or CRI-O | The agent talks to the runtime's socket (`agent.hostPaths.containerdSock`) and reads its storage directory (`agent.hostPaths.containerdStorage`); `agent.runtime` is informational. On CRI-O set those two ([deploy/helm/examples/values-crio.yaml](../../deploy/helm/examples/values-crio.yaml)); nvsnap's data goes under `agent.dataRoot` ([Node data paths](#node-data-paths)) |
-| cgroup v2 | Process discovery and freezing |
+| cgroup v2 | Process discovery and freezing. The agent reads other containers' cgroups as the host's cgroup namespace sees them (it runs privileged with `hostPID`), also when its own container has a private cgroup namespace |
 | Credentials for the image registry (`nvsnap.imageRegistry`) | Every nvsnap image is pulled from it |
 
 The chart installs cert-manager and the NVIDIA GPU Operator as subcharts by
@@ -101,7 +101,7 @@ pod is prepared for capture or restore, and every pod starts cold.
 | Value | Default | What it decides |
 |---|---|---|
 | `agent.captureMethod` | `cachedir` | `cachedir` captures caches and the model, of pods labelled `nvsnap.io/capture: "true"` (or picked by the election); `criu` captures the processes ([ARCHITECTURE.md §2](../ARCHITECTURE.md#2-the-two-capture-methods-and-how-one-is-chosen)) |
-| `agent.image.tag` | `v0.2.70-rminject1` | The agent build. Older than every build in [BENCHMARKS.md](../BENCHMARKS.md) and [SUPPORT.md](../SUPPORT.md), which used pre-release `v0.2.75` to `v0.2.92` builds |
+| `agent.image.tag` | `v0.2.70-rminject1` | The agent build. Older than every build in [BENCHMARKS.md](../BENCHMARKS.md) and [SUPPORT.md](../SUPPORT.md), which used pre-release `v0.2.75` to `v0.2.92` builds. The chart passes `--tool-log-dir` (and `--rails-jobs-dir` with rails on), which the default build does not have: set a build that has them, or the agent exits at start on every node |
 | `agent.criuCaptureOptIn` | `[]` | Under `criu`, which multi-pod instances are captured, by pod label (for example `function-id`); an entry without `values` opts in every pod carrying the label |
 | `webhook.injectScope` | `all` | `all` namespaces not labelled `nvsnap.io/inject=false`, or `optIn`: only namespaces labelled `nvsnap.io/inject=true` |
 | `agent.modelVolume.enabled` | `false` | One model volume per model artifact and tenant |
@@ -133,8 +133,26 @@ cluster's bulk data by itself:
 | Restore overlays | `<dataRoot>/overlays` | `agent.hostPaths.nvsnapOverlays` |
 | Model volume binds (`agent.modelVolume`) | `<dataRoot>/models` | `agent.hostPaths.nvsnapModels` |
 | Node model cache (`agent.nodeModelCache`) | `<dataRoot>/model-cache` | `agent.nodeModelCache.root` |
+| Tool logs: a failed tool's output, on the node only ([Reading a tool log](RUNBOOK.md#reading-a-tool-log)) | `<dataRoot>/tool-logs` | `agent.hostPaths.toolLogs` |
+| Rails jobs (`agent.rails`): what rails fetches print, on the node only | `<dataRoot>/rails-jobs` | `agent.hostPaths.railsJobs` |
 
-When every override is set, `agent.dataRoot` is not needed.
+When every override is set, `agent.dataRoot` is not needed. A release that
+set every path before the tool log directory existed, and no
+`agent.dataRoot`, sets `agent.hostPaths.toolLogs` on upgrade: the render
+asks for `agent.dataRoot` otherwise. The chart refuses a tool log path that
+contains, or lies under, any host directory served off the node or mounted
+into pods: the checkpoints and earlier checkpoint directories, the cache,
+staging, overlays, model volumes (when on), node model cache (when on),
+kubelet pods directory and bundle root. It also refuses a cache, staging,
+overlays, model volume (when on), node model cache (when on), runtime
+storage, runtime socket directory or bundle root path that contains, or
+lies under,
+`/var/lib/nvsnap/tool-logs`: the agent mounts those at their host path,
+beside its tool logs there. With
+`agent.rails.enabled`, the same holds for the rails jobs
+(`agent.hostPaths.railsJobs`, `/var/lib/nvsnap/rails-jobs` in the agent),
+which also must not nest with the tool logs; a release with rails on and no
+`agent.dataRoot` sets `agent.hostPaths.railsJobs` on upgrade.
 
 The data never goes on the container runtime's image filesystem
 (`/var/lib/containerd`, `/var/lib/containers`). Image pulls and nvsnap's
@@ -374,6 +392,13 @@ kubectl -n <namespace> delete pod -l nvsnap.io/mount-holder=<name> --wait
 kubectl -n <namespace> delete pvc <name>
 ```
 
+L2 readers and snapshots now carry the same full capture hash. Before
+upgrading, inventory existing `rox-*` claims and `snap-*` snapshots.
+A reader without this annotation is ineligible for restore. Drain its users
+and use the checkpoint deletion and capture workflow to regenerate it from
+a trusted source. Keep an independent source copy until the new restore is
+verified. Adding the annotation by hand bypasses the identity check.
+
 ## Uninstall
 
 ```bash
@@ -412,6 +437,43 @@ cluster: its API deletes checkpoints and labels pods. Use
 The chart has no option for a load balancer; an operator who needs the
 server reachable from elsewhere exposes it themselves, with their own
 authentication in front.
+
+When `agent.auth.enabled` is true, Helm accepts only `disabled`,
+`permissive` or `required` for `agent.auth.mode`. When authentication is
+disabled, the chart ignores the mode. The server refuses to start with
+an unreadable mode beside a token or with `required` and no token.
+
+With authentication enabled and `agent.auth.mode: required`, callers must
+supply the agents' token (`Authorization: Bearer <token>` from the
+`nvsnap-agent-token` Secret) when reading checkpoint files
+(`GET /api/v1/checkpoints/{id}/files` and `.../file`, and the demo
+equivalents) or calling `POST /api/v1/restores` or `POST /api/v1/demo/checkpoint`.
+Without it these routes answer 401, including to the UI's file browser and restore
+form. In `permissive` mode they stay open, as the agents are. The other
+routes do not check the caller yet: creating and deleting checkpoints
+(NVCA calls these without a token), and listing the agents' checkpoints.
+
+Keep the release namespace limited to trusted operators. The chart places
+`nvsnap-agent-token` only there. **Upgrading from a chart that copied it**
+requires removing the old Secret copies in all former restore namespaces
+and rotating the shared token. The old chart marked those copies
+`helm.sh/resource-policy: keep`. Schedule a maintenance window, finish any
+pending prep jobs, check ownership before deleting old copies, set a fresh
+`agent.auth.token` through a protected values file, and restart the agents
+and server together. They read the key at startup. Update external callers
+that use the same key before enabling restores again.
+
+With `webhook.restorePrepStrategy: init-container`, use the matching agent
+image for `webhook.mountPrepInitImage` or leave the image override empty.
+The new init container presents a per-job credential to the local agent.
+Recreate a pod whose credential expired during scheduling or image pull
+(one hour after admission). See `internal/agent/prep_auth.go` `mountPrepToken`.
+
+For a manual deployment with shared authentication, use the chart's
+`nvsnap-agent` DaemonSet name, `app=nvsnap-agent` label and pod namespace.
+Give the server and agents permission to get that DaemonSet and list its
+pods. Address discovery verifies ownership and readiness before sending
+the credential (`internal/agentendpoint/resolve.go` `Resolver.URLs`).
 
 ### Restored pods start cold
 

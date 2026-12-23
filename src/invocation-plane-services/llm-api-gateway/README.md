@@ -75,6 +75,16 @@ It also removes client copies of the Stargate control headers
 token estimate; outside the decision routes, a zero estimate is sent as `0`. It
 sets its own affinity key when the request has a session.
 
+Just before dispatch, the gateway sets `x-stargate-max-wait-ms` to the whole
+milliseconds left on the upstream request deadline. The gateway stops expired
+requests before dispatch.
+
+- With less than 1 ms left, the gateway sends `0`. Stargate allows the first
+  attempt but skips retries after a retryable rejection.
+- With a positive value, Stargate can retry while time remains and the retry
+  policy allows it.
+- Without a deadline, the gateway omits the header. The usual retry limits apply.
+
 For OpenAI-compatible multi-turn stickiness, chat completions and responses
 accept `prompt_cache_key` and return the selected session value, trimmed, in
 `x-multi-turn-session-id`. Clients can send the same `prompt_cache_key` or
@@ -295,12 +305,20 @@ Useful overrides:
 
 - `NVCF_GATEWAY_ADDR` to bind a specific listen address
 - `NVCF_GATEWAY_MAX_REQUEST_BODY_BYTES` to reject larger request bodies with
-  413 (default `52428800`, 50 MiB; `0` disables the limit)
+  413 (default `52428800`, 50 MiB; `0` disables the limit). The chat,
+  responses, embeddings and messages routes re-encode the JSON they forward.
+  They leave `<`, `>` and `&` unescaped, but Go writes U+2028 and U+2029 in
+  decoded member names as 6-byte escapes. The decision and System One routes
+  forward the client's bytes and replace only top-level `model` values. A
+  forwarded body more than 1 MiB over the limit also gets 413 and is not sent.
+  The gateway logs that 413 at info with `body_limit=outbound`.
 - `NVCF_DECISION_IMAGE_TOKENS` for the flat input token estimate of each image
   on the decision routes (default `1024`, must be `0` or more). The Helm
   chart sets it with `llmApiGateway.config.decisionImageTokens`.
 - `STARGATE_CONNECT_TIMEOUT` to control Stargate dial timeout
-- `STARGATE_REQUEST_TIMEOUT` to cap end-to-end Stargate request time
+- `STARGATE_REQUEST_TIMEOUT` to cap the Stargate request, including the response
+  stream. The timer starts after the last-cluster lookup. An earlier parent
+  deadline takes precedence. The default (`0`) disables the timer.
 - `STARGATE_LAST_CLUSTER_ENABLED=true` to send session last-cluster hints to
   Stargate (default `false`)
 - `STARGATE_LAST_CLUSTER_TTL` for the last-cluster entry lifetime, reset on

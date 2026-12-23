@@ -42,6 +42,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/election"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 )
 
 // storageProfilesConfigMap is the optional per-cluster overlay that
@@ -52,7 +53,7 @@ const storageProfilesConfigMap = "nvsnap-storage-profiles"
 // matched no storage profile. It is deliberately distinct from a
 // transient failure: the caller disables L2 rather than promoting on
 // capability the driver never proved.
-var errUnqualifiedStorage = errors.New("L2 storage profile: provisioner matched no storage profile")
+var errUnqualifiedStorage = report.Sentinel(report.NewCode("UNQUALIFIED_STORAGE"), report.Msg("L2 storage profile: provisioner matched no storage profile"))
 
 // resolveL2Promoter reads the L2 StorageClass's provisioner +
 // parameters.type, resolves a StorageProfile (built-in table overlaid by
@@ -102,6 +103,9 @@ func resolveL2Promoter(ctx context.Context, kc kubernetes.Interface, dyn dynamic
 		log.WithError(err).WithField("strategy", profile.Strategy).
 			Error("L2 storage profile: cannot construct promoter; L2 disabled")
 		return nil, &profile, fmt.Errorf("construct promoter for strategy %q: %w", profile.Strategy, err)
+	}
+	if snapshot, ok := promoter.(*checkpointstore.SnapshotClonePromoter); ok {
+		snapshot.RecordNamespace = namespace
 	}
 	log.WithFields(logrus.Fields{
 		"sc": scName, "provisioner": provisioner, "type": volType,
@@ -245,8 +249,8 @@ func (a *Agent) startL2Backend(_ context.Context, cfg L2BackendConfig) (checkpoi
 		Log:               log,
 		// Claims to a capture only in its tenant's namespaces, and only for
 		// the election's followers of that capture.
-		TenantOf:   func(_ context.Context, ns string) string { return a.tenantScope(ns) },
-		IsFollower: isElectionFollower,
+		TenantLabel: a.config.TenantLabel,
+		IsFollower:  isElectionFollower,
 	}
 	log.WithFields(logrus.Fields{
 		"storage_class":  cfg.StorageClass,

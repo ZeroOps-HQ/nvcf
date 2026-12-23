@@ -20,6 +20,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/election"
@@ -54,6 +55,8 @@ type CRIUGroup struct {
 	Checkpoints []string
 	Nodes       []string
 	GPUShare    bool
+	// ColdUntil limits recovery of an orphaned rank to its own instance.
+	ColdUntil map[string]time.Time
 	// Companion marks the members without GPUs (by slot), captured with
 	// the GPU ranks, which hold slots 0 to Ranks()-1.
 	Companion []bool
@@ -71,11 +74,6 @@ type CRIUGroup struct {
 	// configuration as its pod was admitted (ProcessConfig). Empty for
 	// none recorded: a capture from before it was.
 	ProcessConfigs []string
-	// UnusedVolumes are the emptyDir volumes no restored process of any
-	// member uses, whose setup every placeholder skips
-	// (GroupUnusedVolumes); empty for none, or a capture that did not
-	// decide it.
-	UnusedVolumes []string
 	// VerifyNamespace, when set, is the only namespace that may restore
 	// from the capture: the instance stopped for it, whose restore
 	// verifies it. Empty once a restore has succeeded.
@@ -145,6 +143,30 @@ func matchingSlots(slots []int, recorded []string, pc string) (match []int, chan
 	return match, changed
 }
 
+// CRIURankMatches checks a multi-rank placeholder against the index
+// its controller gave it, independently of its restore annotations.
+func CRIURankMatches(pod *corev1.Pod, ordinal int) bool {
+	// The webhook mounted the original checkpoint when it admitted
+	// the rank. Unlike a controller's worker label, this volume cannot
+	// be changed after admission.
+	for i := range pod.Spec.Volumes {
+		v := &pod.Spec.Volumes[i]
+		if v.Name == criuCheckpointsVolume && (v.HostPath == nil || !strings.HasSuffix(v.HostPath.Path, "/"+pod.Annotations[CRIURestoreAnnotation])) {
+			return false
+		}
+	}
+	if _, ok := pod.Labels[GroveScalingGroupPodLabel]; ok {
+		return pod.Labels[GroveScalingGroupPodLabel] == strconv.Itoa(ordinal)
+	}
+	if _, ok := pod.Labels[lwsWorkerIndexLabel]; ok {
+		return pod.Labels[lwsWorkerIndexLabel] == strconv.Itoa(ordinal)
+	}
+	if ref := metav1.GetControllerOf(pod); ref != nil && ref.Kind == "StatefulSet" {
+		return strings.HasSuffix(pod.Name, "-"+strconv.Itoa(ordinal))
+	}
+	return ordinal == 0
+}
+
 // criuGroupRestorePatches admits pod as its member's restore placeholder
 // when a group capture of its configuration exists, else returns nil: a
 // GPU rank by its ordinal in its instance, a companion by the slot its own
@@ -207,7 +229,7 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 		}
 		ranks := m.groupSize(ctx, pod)
 		ordinal = podOrdinal(pod)
-		if ranks != g.Ranks() || ordinal >= ranks {
+		if ranks != g.Ranks() || ordinal < 0 || ordinal >= ranks {
 			log.WithFields(logrus.Fields{"ordinal": ordinal, "size": ranks, "captured": g.Ranks()}).
 				Info("CRIU group restore: the capture is of a different instance size; cold start")
 			admit(metrics.AdmitCold, "size-mismatch")
@@ -267,9 +289,6 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 	if ordinal < len(g.ColdEntrypoints) && g.ColdEntrypoints[ordinal] != "" {
 		man.SourcePodMeta[ColdEntrypointMeta] = g.ColdEntrypoints[ordinal]
 	}
-	if len(g.UnusedVolumes) > 0 {
-		man.SourcePodMeta[unusedVolumesMeta] = strings.Join(g.UnusedVolumes, ",")
-	}
 	id := g.Checkpoints[ordinal]
 	// A capture of one pod with no companions restores alone: nothing it
 	// waits on is a placeholder, so it runs its init containers like a
@@ -289,6 +308,9 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 	if companion {
 		cp = append(cp, PatchOp{Op: "add", Path: "/metadata/annotations/" + jsonPointerEscape(CRIUGroupCompanionAnnotation), Value: "true"})
 		log.WithFields(logrus.Fields{"checkpoint": id, "slot": ordinal, "size": size}).Info("CRIU group restore: pod admitted as its instance's companion placeholder")
+		// A companion's download (a frontend's model) seeds from the node's
+		// copy as a rank's does.
+		cp = append(cp, m.placeholderModelCachePatches(ctx, pod, cp)...)
 		return mergePatchPlan(withPIDReserve(pod, cp))
 	}
 	// The restored processes keep the mounts they were dumped with, so the
@@ -301,8 +323,8 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 		admit(metrics.AdmitCold, "model-unavailable")
 		return nil
 	}
-	cp = append(cp, newMetaPatcher(pod).annotation(CacheURIAnnotation, uri)...)
-	cp = append(cp, m.processConfigPatches(pod)...)
+	// Mutate puts the parts of the cold admission a placeholder keeps
+	// ahead of these (admission_plan.go), its admission identity among them.
 	cp = append(cp, m.placeholderModelCachePatches(ctx, pod, cp)...)
 	log.WithFields(logrus.Fields{"checkpoint": id, "ordinal": ordinal, "size": size}).Info("CRIU group restore: pod admitted as its rank's restore placeholder")
 	admit(metrics.AdmitRestore, "")

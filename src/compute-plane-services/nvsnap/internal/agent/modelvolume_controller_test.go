@@ -6,9 +6,6 @@ package agent
 import (
 	"context"
 	"fmt"
-	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tarstream"
-	"github.com/gorilla/mux"
-	"k8s.io/apimachinery/pkg/types"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,6 +16,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tarstream"
+	"github.com/gorilla/mux"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/sirupsen/logrus"
 	batchv1 "k8s.io/api/batch/v1"
@@ -33,11 +34,16 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 )
 
 // mvURI is a model identity as the webhook stamps it: scoped to the tenant
 // of the pod's namespace (modelvolume.ScopedURI).
 const mvURI = "tenant:" + testTenantLabel + "=t1/ngc://org/team/nemotron3-ultra-genrm:bf16-fixed"
+
+const testCacheURI = "tenant:" + testTenantLabel + "=t1/cache://abc123"
 
 const testTenantLabel = "nca-id"
 
@@ -513,6 +519,7 @@ func TestModelVolumeController_StagingGivesUpAfterAttempts(t *testing.T) {
 // deadline: same cleanup as a failing copy, and the pending reader is
 // released so its owner surfaces the real error.
 func TestModelVolumeController_StagingGivesUpWhenDownloadCannotStart(t *testing.T) {
+	t.Cleanup(toollog.Configure(t.TempDir(), "n0"))
 	ctx := context.Background()
 	kc, p, pod := stagingFixture(t, "node-a")
 	pending := readerPod("sr-fn", "")
@@ -553,8 +560,12 @@ func TestModelVolumeController_StagingGivesUpWhenDownloadCannotStart(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := rec.Annotations[modelvolume.FailedAnnotation]; !strings.Contains(got, "exec format error") || !strings.Contains(got, "restarted 3 times") {
-		t.Errorf("failure record must carry the kubelet message, got %q", got)
+	got := rec.Annotations[modelvolume.FailedAnnotation]
+	if !strings.HasPrefix(got, "MODEL_DOWNLOAD_FAILED log=") {
+		t.Errorf("the failure record carries the code and the tool log's ref, got %q", got)
+	}
+	if text := modelFailureText(t, got); !strings.Contains(text, "exec format error") || !strings.Contains(text, "restarted 3 times") {
+		t.Errorf("the tool log the record names holds the kubelet message, got %q", text)
 	}
 }
 
@@ -597,7 +608,7 @@ func TestModelVolumeController_SharedFilesystemJobCompletesPrimary(t *testing.T)
 	if _, err := kc.CoreV1().Pods("sr-fn").Create(ctx, jobPod, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.RecordFailure(ctx, mvURI, "an earlier attempt"); err != nil {
+	if err := p.RecordFailure(ctx, mvURI, report.Msg("an earlier attempt")); err != nil {
 		t.Fatal(err)
 	}
 	// The failure released the download; the retry's admission claimed it
@@ -653,8 +664,8 @@ func cacheFixture(t *testing.T, kc *fake.Clientset, cache *modelvolume.Provision
 	t.Helper()
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("mini-service-kimi-k3-%d", ordinal), Namespace: "sr-fn", UID: types.UID(fmt.Sprintf("uid-%s-%d", node, ordinal)),
-			Labels: map[string]string{modelvolume.IdentityLabel: modelvolume.Key(mvURI), modelvolume.RoleLabel: "reader", cacheCaptureLabel: "true", modelvolume.CacheKeyLabel: modelvolume.Key("cache://abc123")},
-			Annotations: map[string]string{modelvolume.IdentityAnnotation: mvURI, cacheURIAnnotation: "cache://abc123", cacheVolumeAnnotation: "nvsnap-cachedir", cacheSubpathAnnotation: "cache",
+			Labels: map[string]string{modelvolume.IdentityLabel: modelvolume.Key(mvURI), modelvolume.RoleLabel: "reader", cacheCaptureLabel: "true", modelvolume.CacheKeyLabel: modelvolume.Key(testCacheURI)},
+			Annotations: map[string]string{modelvolume.IdentityAnnotation: mvURI, cacheURIAnnotation: testCacheURI, cacheVolumeAnnotation: "nvsnap-cachedir", cacheSubpathAnnotation: "cache",
 				modelvolume.CacheOrdinalAnnotation: strconv.Itoa(ordinal), modelvolume.CacheGroupSizeAnnotation: strconv.Itoa(group)}},
 		Spec: corev1.PodSpec{NodeName: node, Volumes: cacheDirVolumes},
 	}
@@ -737,7 +748,7 @@ func TestModelVolumeController_SingleRankGroupCollectedFromReadyPod(t *testing.T
 	}
 	c.Handle(ctx, pod)
 	waitUntil(t, "rank ready annotated", func() bool { return rankReady(t, kc, pod) })
-	waitUntil(t, "set complete", func() bool { st, _ := cache.Lookup(ctx, "cache://abc123"); return st.Complete })
+	waitUntil(t, "set complete", func() bool { st, _ := cache.Lookup(ctx, testCacheURI); return st.Complete })
 	// HOME is the collected root; the NGC CLI config (API key) and the Hub
 	// token must never travel in a set shared by every pod of the
 	// configuration.
@@ -759,19 +770,19 @@ func TestModelVolumeController_SingleRankGroupCollectedFromReadyPod(t *testing.T
 		t.Error("a rank is copied keeping owners and modes")
 	}
 	pv, _ := kc.CoreV1().PersistentVolumes().Get(ctx, "pvc-staged", metav1.GetOptions{})
-	if pv.Labels[modelvolume.CacheLabel] != modelvolume.Key("cache://abc123") || pv.Labels[modelvolume.IdentityLabel] != "" {
+	if pv.Labels[modelvolume.CacheLabel] != modelvolume.Key(testCacheURI) || pv.Labels[modelvolume.IdentityLabel] != "" {
 		t.Errorf("set PV labelled under the cache label only: %v", pv.Labels)
 	}
 	if pv.Annotations[modelvolume.CacheOwnersAnnotation] != modelvolume.CacheOwnersKept {
 		t.Errorf("set PV records that it kept owners: %v", pv.Annotations)
 	}
-	if st, _ := cache.Lookup(ctx, "cache://abc123"); !st.OwnersKept {
+	if st, _ := cache.Lookup(ctx, testCacheURI); !st.OwnersKept {
 		t.Errorf("Lookup reports the kept owners: %+v", st)
 	}
 	if size := pv.Spec.Capacity[corev1.ResourceStorage]; size.String() != "1Gi" {
 		t.Errorf("31 MiB set rounds up to the 1Gi floor, got %s", size.String())
 	}
-	if _, err := kc.CoreV1().PersistentVolumeClaims("nvsnap-system").Get(ctx, cache.Cfg.ClaimName("cache://abc123"), metav1.GetOptions{}); err == nil {
+	if _, err := kc.CoreV1().PersistentVolumeClaims("nvsnap-system").Get(ctx, cache.Cfg.ClaimName(testCacheURI), metav1.GetOptions{}); err == nil {
 		t.Error("set claim released after the copy")
 	}
 }
@@ -813,7 +824,7 @@ func TestModelVolumeController_GroupCollectedWhenAllRanksReady(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Handle(ctx, remote) // event from the other node's pod: this agent only collects, never measures it
-	waitUntil(t, "set complete", func() bool { st, _ := cache.Lookup(ctx, "cache://abc123"); return st.Complete })
+	waitUntil(t, "set complete", func() bool { st, _ := cache.Lookup(ctx, testCacheURI); return st.Complete })
 	if cp.local[filepath.Join(mount, "0")] == "" {
 		t.Errorf("local rank 0 copied into /0/: %v", cp.local)
 	}
@@ -850,14 +861,22 @@ func TestModelVolumeController_RankWaitsForTreeToSettle(t *testing.T) {
 		return mount, func(context.Context) error { return nil }, nil
 	}
 	c.Handle(ctx, pod)
-	waitUntil(t, "first pass measured twice", func() bool { return calls == 2 })
-	time.Sleep(20 * time.Millisecond)
+	// Let the worker finish both measurements and release the rank
+	// before reading its counter or sending the next event.
+	waitUntil(t, "first measurement complete", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return !c.inflight["rank:"+string(pod.UID)]
+	})
+	if calls != 2 {
+		t.Fatalf("first pass measured the tree %d times, want 2", calls)
+	}
 	if rankReady(t, kc, pod) {
 		t.Fatal("a changing tree must not be marked ready")
 	}
 	c.Handle(ctx, pod) // next event: 31 MiB twice
 	waitUntil(t, "ready once settled", func() bool { return rankReady(t, kc, pod) })
-	waitUntil(t, "collected", func() bool { st, _ := cache.Lookup(ctx, "cache://abc123"); return st.Complete })
+	waitUntil(t, "collected", func() bool { st, _ := cache.Lookup(ctx, testCacheURI); return st.Complete })
 }
 
 // Only this node's Ready pods are measured; a not-Ready pod or another
@@ -890,7 +909,7 @@ func TestModelVolumeController_ServeRank(t *testing.T) {
 	os.WriteFile(filepath.Join(tree, "triton", "k.cubin"), []byte("cubin"), 0o644)
 	r := mux.NewRouter()
 	r.HandleFunc("/v1/cache-rank/{key}/{ordinal}", c.ServeRank)
-	key := modelvolume.Key("cache://abc123")
+	key := modelvolume.Key(testCacheURI)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/cache-rank/"+key+"/3", nil))
 	if w.Code != http.StatusNotFound {
@@ -1009,7 +1028,7 @@ func TestModelVolumeController_SetSizedFromFreshMeasurement(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Handle(ctx, local)
-	waitUntil(t, "set complete", func() bool { st, _ := cache.Lookup(ctx, "cache://abc123"); return st.Complete })
+	waitUntil(t, "set complete", func() bool { st, _ := cache.Lookup(ctx, testCacheURI); return st.Complete })
 	pv, _ := kc.CoreV1().PersistentVolumes().Get(ctx, "pvc-staged", metav1.GetOptions{})
 	if size := pv.Spec.Capacity[corev1.ResourceStorage]; size.String() != "2Gi" {
 		t.Errorf("set sized from fresh measurements (700 MiB + 550 MiB + 10%% -> 2Gi), not from the 1.2 MB stamp: got %s", size.String())
@@ -1157,6 +1176,7 @@ func TestModelVolumeController_WriterPodOpensPrimaryRootOnItsNode(t *testing.T) 
 // the download container's last words, and its writer view is retired.
 // The primary claim stays so a retry reuses the volume.
 func TestModelVolumeController_FailedJobRecordsFailureAndRetiresWriterView(t *testing.T) {
+	t.Cleanup(toollog.Configure(t.TempDir(), "n0"))
 	ctx := context.Background()
 	kc, p, minter := sharedFilesystemFixture(t)
 	sysNS := p.Cfg.SystemNamespace()
@@ -1176,8 +1196,8 @@ func TestModelVolumeController_FailedJobRecordsFailureAndRetiresWriterView(t *te
 	job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Reason: "BackoffLimitExceeded", Message: "Job has reached the specified backoff limit"}}
 	c := &ModelVolumeController{Kube: kc, Provisioner: p, Minter: minter, NodeName: "node-a", Log: logrus.New()}
 	var marked []string
-	c.markFailed = func(_ context.Context, uri, ns, claim, reason string) error {
-		marked = append(marked, ns+"/"+claim+": "+reason)
+	c.markFailed = func(_ context.Context, uri, ns, claim string, reason report.Safe) error {
+		marked = append(marked, ns+"/"+claim+": "+reason.String())
 		return nil
 	}
 	c.HandleJob(ctx, job)
@@ -1186,16 +1206,16 @@ func TestModelVolumeController_FailedJobRecordsFailureAndRetiresWriterView(t *te
 	if st.Complete || !st.Failed {
 		t.Fatalf("the failure is recorded and the primary is not complete: %+v", st)
 	}
-	if len(marked) != 1 || !strings.HasPrefix(marked[0], sysNS+"/"+modelvolume.ClaimName(mvURI)+": ") || !strings.Contains(marked[0], "Permission denied") {
-		t.Errorf("the failure marker is written once on the primary with the reason: %v", marked)
+	if len(marked) != 1 || !strings.HasPrefix(marked[0], sysNS+"/"+modelvolume.ClaimName(mvURI)+": MODEL_DOWNLOAD_FAILED log=") {
+		t.Errorf("the failure marker is written once on the primary with the code and the ref: %v", marked)
 	}
 	rec, err := kc.CoreV1().ConfigMaps(sysNS).Get(ctx, p.Cfg.FailureRecordName(mvURI), metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	reason := rec.Annotations[modelvolume.FailedAnnotation]
-	if !strings.Contains(reason, "BackoffLimitExceeded") || !strings.Contains(reason, "Permission denied: '/model/hub'") {
-		t.Errorf("the record carries the Job's reason and the download container's last words, got %q", reason)
+	if text := modelFailureText(t, reason); !strings.Contains(text, "BackoffLimitExceeded") || !strings.Contains(text, "Permission denied: '/model/hub'") {
+		t.Errorf("the tool log the record names holds the Job's reason and the download container's last words, got %q (record %q)", text, reason)
 	}
 	if _, err := kc.CoreV1().PersistentVolumeClaims("sr-fn").Get(ctx, p.Cfg.WriterViewClaimName(mvURI), metav1.GetOptions{}); err == nil {
 		t.Error("the writer view claim is retired with the failed Job")
@@ -1231,7 +1251,7 @@ func TestModelVolumeController_FailedSharedDownloadRecreatesWaitingReaders(t *te
 	job.UID = "job-uid-readers"
 	job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Reason: "BackoffLimitExceeded"}}
 	c := &ModelVolumeController{Kube: kc, Provisioner: p, Minter: minter, NodeName: "node-a", Log: logrus.New()}
-	c.markFailed = func(context.Context, string, string, string, string) error { return nil }
+	c.markFailed = func(context.Context, string, string, string, report.Safe) error { return nil }
 	c.HandleJob(ctx, job)
 	for _, ns := range []string{"sr-fn", "sr-other"} {
 		name := map[string]string{"sr-fn": "waiting-a", "sr-other": "waiting-b"}[ns]
@@ -1256,7 +1276,7 @@ func TestModelVolumeController_FailureMarkerWrittenThroughTheMount(t *testing.T)
 		return mount, func(context.Context) error { released = true; return nil }, nil
 	}
 	c.init()
-	if err := c.markFailed(ctx, mvURI, p.Cfg.SystemNamespace(), modelvolume.ClaimName(mvURI), "BackoffLimitExceeded: exit 1"); err != nil {
+	if err := c.markFailed(ctx, mvURI, p.Cfg.SystemNamespace(), modelvolume.ClaimName(mvURI), report.Msg("BackoffLimitExceeded: exit 1")); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(filepath.Join(mount, modelvolume.FailedMarkerFile))
@@ -1284,7 +1304,7 @@ func TestModelVolumeController_FailureMarkerWrittenByTheJobsNode(t *testing.T) {
 	calls := 0
 	for _, node := range []string{"node-a", "node-z"} {
 		c := &ModelVolumeController{Kube: kc, Provisioner: p, Minter: minter, NodeName: node, Log: logrus.New()}
-		c.markFailed = func(context.Context, string, string, string, string) error { calls++; return nil }
+		c.markFailed = func(context.Context, string, string, string, report.Safe) error { calls++; return nil }
 		c.HandleJob(ctx, job)
 	}
 	if calls != 1 {
@@ -1339,11 +1359,157 @@ func TestModelVolumeController_MarkFailedWithoutCacheVolume(t *testing.T) {
 	c := &ModelVolumeController{Kube: kc, Provisioner: p, NodeName: "node-a", Log: logrus.New()}
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
-	err := c.markFailedThroughHolder(ctx, mvURI, sysNS, claim, "download failed")
+	err := c.markFailedThroughHolder(ctx, mvURI, sysNS, claim, report.Msg("download failed"))
 	if err == nil {
 		t.Fatal("holder never runs here: want an error")
 	}
 	if !strings.Contains(err.Error(), "collect holder not running") {
 		t.Fatalf("want the holder wait to fail, got %v", err)
+	}
+}
+
+// modelFailureText is the tool log a failure record's reason names.
+func modelFailureText(t *testing.T, reason string) string {
+	t.Helper()
+	_, after, ok := strings.Cut(reason, " log=")
+	if !ok {
+		t.Fatalf("no tool log ref in %q", reason)
+	}
+	ref, ok := report.ParseLogRef(after)
+	if !ok {
+		t.Fatalf("malformed ref in %q", reason)
+	}
+	b, err := os.ReadFile(toollog.Path(ref))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestModelVolumeController_OversizedGroupAnnotation(t *testing.T) {
+	ctx := context.Background()
+	kc, cache, c := cacheController(t, "node-a")
+	p := cacheFixture(t, kc, cache, "node-b", 0, 1, true)
+	p.Annotations[modelvolume.CacheRankReadyAnnotation] = "true"
+	p.Annotations[modelvolume.CacheGroupSizeAnnotation] = strconv.Itoa(int(^uint(0) >> 1))
+	if _, err := kc.CoreV1().Pods(p.Namespace).Update(ctx, p, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	ranks, ready, _, ok, err := c.groupRanks(ctx, p.Annotations[cacheURIAnnotation])
+	if err != nil || ok || ready != 1 || ranks != nil {
+		t.Fatalf("oversized group was not treated as incomplete: ready=%d complete=%t err=%v", ready, ok, err)
+	}
+	// Parse overflow is also untrusted. Neither it nor a nonpositive
+	// count may turn into the default single rank. A corrected event
+	// on this same controller must still work.
+	for _, size := range []string{"999999999999999999999", "-1", "0", "1"} {
+		p.Annotations[modelvolume.CacheGroupSizeAnnotation] = size
+		if _, err := kc.CoreV1().Pods(p.Namespace).Update(ctx, p, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, ok, err := c.groupRanks(ctx, p.Annotations[cacheURIAnnotation]); err != nil || ok != (size == "1") {
+			t.Errorf("rank count %s complete=%t err=%v", size, ok, err)
+		}
+	}
+}
+
+func TestModelVolumeController_DisabledCacheWithLingeringRanks(t *testing.T) {
+	ctx := context.Background()
+	kc, cache, c := cacheController(t, "node-a")
+	p := cacheFixture(t, kc, cache, "node-a", 0, 1, true)
+	p.Annotations[modelvolume.CacheRankReadyAnnotation] = "true"
+	if _, err := kc.CoreV1().Pods(p.Namespace).Update(ctx, p, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// A restart in CRIU mode leaves the model volume controller running
+	// without a cache provisioner. Old capture and refresh events still arrive.
+	c.Cache = nil
+	c.Handle(ctx, p.DeepCopy())
+	delete(p.Labels, cacheCaptureLabel)
+	p.Annotations[modelvolume.CacheRankDeltaAnnotation] = "true"
+	c.Handle(ctx, p)
+	c.mu.Lock()
+	if len(c.inflight) != 0 {
+		t.Errorf("started work with cache disabled: %v", c.inflight)
+	}
+	c.mu.Unlock()
+	r := mux.NewRouter()
+	r.HandleFunc("/v1/cache-rank/{key}/{ordinal}", c.ServeRank)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/cache-rank/"+p.Labels[modelvolume.CacheKeyLabel]+"/0", http.NoBody))
+	if w.Code != http.StatusNotFound {
+		t.Errorf("disabled rank endpoint returned HTTP %d", w.Code)
+	}
+}
+
+func TestModelVolumeController_RefusesUnsafeRankTrees(t *testing.T) {
+	for _, mode := range []string{"redirect", "alias-first", "alias-last", "clean"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			kc, cache, c := cacheController(t, "node-a")
+			host, dst := t.TempDir(), t.TempDir()
+			c.HostFSRoot, c.Copier = host, NewAgentCopier(host, nil)
+			c.collectAttach = func(context.Context, string, string, string) (string, func(context.Context) error, error) {
+				return dst, func(context.Context) error { return nil }, nil
+			}
+			p := cacheFixture(t, kc, cache, "node-a", 0, 1, true)
+			p.Annotations[modelvolume.CacheRankReadyAnnotation] = "true"
+			p.Annotations[cacheSubpathAnnotation] = "nested/cache"
+			root := filepath.Join(host, "var", "lib", "kubelet", "pods", string(p.UID), "volumes", "kubernetes.io~empty-dir", "nvsnap-cachedir")
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			must(os.MkdirAll(root, 0o755))
+			if mode == "redirect" {
+				must(os.Symlink(t.TempDir(), filepath.Join(root, "nested")))
+			}
+			tree := filepath.Join(root, "nested", "cache")
+			must(os.MkdirAll(tree, 0o755))
+			must(os.WriteFile(filepath.Join(tree, "kernel"), []byte("kernel data"), 0o644))
+			must(os.WriteFile(filepath.Join(tree, ".netrc"), []byte("secret canary"), 0o600))
+			if mode == "alias-first" || mode == "alias-last" {
+				alias := "zzz"
+				if mode == "alias-first" {
+					alias = ".aaa"
+				}
+				must(os.Link(filepath.Join(tree, ".netrc"), filepath.Join(tree, alias)))
+			}
+			_, err := kc.CoreV1().Pods(p.Namespace).Update(ctx, p, metav1.UpdateOptions{})
+			must(err)
+			c.Handle(ctx, p)
+			waitUntil(t, "collector finished", func() bool {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				return len(c.inflight) == 0
+			})
+			st, err := cache.Lookup(ctx, testCacheURI)
+			must(err)
+			if st.Complete != (mode == "clean") {
+				t.Errorf("local completion=%t", st.Complete)
+			}
+			r := mux.NewRouter()
+			r.HandleFunc("/v1/cache-rank/{key}/{ordinal}", c.ServeRank)
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/cache-rank/"+modelvolume.Key(testCacheURI)+"/0", http.NoBody))
+			if mode != "clean" {
+				if w.Code == http.StatusOK || strings.Contains(w.Body.String(), "secret canary") {
+					t.Errorf("served an unsafe rank, HTTP %d", w.Code)
+				}
+				return
+			}
+			peer := t.TempDir()
+			_, _, err = tarstream.Extract(w.Body, peer, false)
+			must(err)
+			for _, dir := range []string{filepath.Join(dst, "0"), peer} {
+				b, err := os.ReadFile(filepath.Join(dir, "kernel"))
+				must(err)
+				if _, err := os.Stat(filepath.Join(dir, ".netrc")); !os.IsNotExist(err) || string(b) != "kernel data" {
+					t.Errorf("unexpected tree in %s", dir)
+				}
+			}
+		})
 	}
 }

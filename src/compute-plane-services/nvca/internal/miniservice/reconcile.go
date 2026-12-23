@@ -882,7 +882,7 @@ func (r *Reconciler) doInstall(ctx context.Context,
 		}
 		if !isInitContainersComplete(utilsPod) {
 			log.V(1).Info("Utils pod init containers have not completed, waiting for initialization event")
-			return reconcile.Result{}, nil
+			return reconcile.Result{RequeueAfter: r.utilsPodInitRequeueAfter(ctx, utilsPod, schedulingTimeout)}, nil
 		}
 		log.V(1).Info("Utils pod init containers have completed, proceeding with install")
 	} else if apierrors.IsNotFound(err) {
@@ -1036,7 +1036,7 @@ func (r *Reconciler) doUpdateWorkload(ctx context.Context,
 		}
 		if !isInitContainersComplete(utilsPod) {
 			log.V(1).Info("Utils pod init containers have not completed, waiting for initialization event to update workload")
-			return reconcile.Result{}, nil
+			return reconcile.Result{RequeueAfter: r.utilsPodInitRequeueAfter(ctx, utilsPod, schedulingTimeout)}, nil
 		}
 		log.V(1).Info("Utils pod init containers have completed, proceeding with workload update")
 	case apierrors.IsNotFound(err):
@@ -1672,6 +1672,9 @@ func (r *Reconciler) applyWorkload(ctx context.Context,
 	} else {
 		c = r.Client
 	}
+	if err := r.checkWorkloadObjectsNotReserved(ctx, objs...); err != nil {
+		return err
+	}
 	return r.create(ctx, ms, objectMutatorSet{}, genericMutator, c, objs...)
 }
 
@@ -1689,6 +1692,9 @@ func (r *Reconciler) applySSAWorkload(ctx context.Context,
 		}
 	} else {
 		c = r.Client
+	}
+	if err := r.checkWorkloadObjectsNotReserved(ctx, objs...); err != nil {
+		return err
 	}
 	return r.applySSA(ctx, ms, objectMutatorSet{}, genericMutator, c, objs...)
 }

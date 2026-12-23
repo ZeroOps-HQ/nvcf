@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -32,6 +33,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/containerd"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/yaml"
@@ -386,8 +388,16 @@ func TestGpushareSyncOpen_ArgsAndSupport(t *testing.T) {
 	if got := gpushareResumeArgs("", "/f", false, 0, 0, []int{7}); slices.Contains(got, "--sync-open") {
 		t.Errorf("--sync-open when not asked: %v", got)
 	}
-	if slices.Contains(gpushareSuspendArgs("/s", "/f", []int{7}), "--sync-open") {
-		t.Error("the suspend carries --sync-open")
+	// The suspend's own rollback holds the launches as the resume would
+	// (review of #4188, pass 22: a rollback across nodes resumed before the
+	// other nodes had rebound).
+	if got, want := gpushareSuspendArgs("/s", "/f", gpushareSyncOpenWait, []int{7}),
+		[]string{"--timeout-ms", "120000", "--store", "/s", "--ckpt-dir", "/s", "--fabric-map", "/f",
+			"--sync-open", strconv.FormatInt(gpushareSyncOpenWait.Milliseconds(), 10), "suspend", "7"}; !slices.Equal(got, want) {
+		t.Errorf("suspend args = %v, want %v", got, want)
+	}
+	if slices.Contains(gpushareSuspendArgs("/s", "/f", 0, []int{7}), "--sync-open") {
+		t.Error("the suspend carries --sync-open when not asked")
 	}
 	if toolVerb(want) != "resume" {
 		t.Errorf("toolVerb = %q", toolVerb(want))
@@ -408,16 +418,16 @@ func TestGpushareSyncOpen_ArgsAndSupport(t *testing.T) {
 // The tool says when it let the launches through before every node
 // resumed; the resume then fails as stalled (the workload runs).
 func TestResumeOutputErr(t *testing.T) {
-	if err := resumeOutputErr("pid=7 open: ok opened\nsync-open: every node resumed: launches let through\n"); err != nil {
+	if err := resumeOutputErr(t.Context(), "pid=7 open: ok opened\nsync-open: every node resumed: launches let through\n"); err != nil {
 		t.Errorf("synced open: %v", err)
 	}
-	if err := resumeOutputErr("thawed all pids\n"); err != nil {
+	if err := resumeOutputErr(t.Context(), "thawed all pids\n"); err != nil {
 		t.Errorf("plain resume: %v", err)
 	}
 	line := "sync-open: the driver answered abort (a node did not resume); " + openUnsyncedText
-	err := resumeOutputErr("pid=7 open: ok opened\n" + line + "\nthawed all pids\n")
-	if !errors.Is(err, errResumeStalled) || !strings.Contains(err.Error(), line) {
-		t.Errorf("unsynced open: %v; want stalled with the tool's line", err)
+	err := resumeOutputErr(t.Context(), "pid=7 open: ok opened\n"+line+"\nthawed all pids\n")
+	if !errors.Is(err, errResumeStalled) || !report.HasCode(err, codeOpenUnsynced) || strings.Contains(err.Error(), "driver answered") {
+		t.Errorf("unsynced open: %v; want stalled, coded, without the tool's line", err)
 	}
 }
 
@@ -429,7 +439,7 @@ func TestResumeSource_UnsyncedOpenIsStalled(t *testing.T) {
 	t.Cleanup(func() { gpushareToolRun = prev })
 	out := "thawed all pids\npid=7 open: ok opened\n"
 	var args []string
-	gpushareToolRun = func(_ context.Context, _ int, _ []string, _ time.Duration, a ...string) (string, error) {
+	gpushareToolRun = func(_ context.Context, _ gpuToolTarget, _ []string, _ time.Duration, a ...string) (string, error) {
 		args = a
 		return out, nil
 	}
@@ -442,14 +452,67 @@ func TestResumeSource_UnsyncedOpenIsStalled(t *testing.T) {
 	}
 	out += "sync-open: no verdict in /f/o after 180000 ms; " + openUnsyncedText + "\n"
 	err := settleSource(true, true, false, func() error { return resumeSource(t.Context(), 1, []int{7}, "/f", gpushareSyncOpenWait, log) })
-	if !errors.Is(err, errResumeStalled) || errors.Is(err, errSourceLeftSuspended) || !strings.Contains(err.Error(), "no verdict") {
-		t.Fatalf("unsynced resume: %v; want stalled with the tool's line, not left suspended", err)
+	if !errors.Is(err, errResumeStalled) || errors.Is(err, errSourceLeftSuspended) || !report.HasCode(err, codeOpenUnsynced) {
+		t.Fatalf("unsynced resume: %v; want stalled and coded, not left suspended", err)
 	}
 	// The stop failed after the suspend: the resume goes through the
 	// holder, which opens at once and says so.
 	out = "sync-open: only after stop; " + openUnsyncedText + "\nresume requested (signal 10)\nthawed all pids\n"
 	err = settleSource(true, true, false, func() error { return resumeSource(t.Context(), 1, []int{7}, "/f", gpushareSyncOpenWait, log) })
-	if !errors.Is(err, errResumeStalled) || errors.Is(err, errSourceLeftSuspended) || !strings.Contains(err.Error(), "only after stop") {
+	if !errors.Is(err, errResumeStalled) || errors.Is(err, errSourceLeftSuspended) || !report.HasCode(err, codeOpenUnsynced) {
 		t.Fatalf("resume through the holder: %v; want stalled, not left suspended", err)
 	}
+}
+
+// Inspect the live descriptors passed by the resume path, without entering
+// anything on the test host. A restored tree can have a boottime offset
+// even when no --clock-at budget was set. Rollback uses the source clock.
+func TestGPUShareResumeTimeNamespace(t *testing.T) {
+	if _, err := os.Stat("/proc/self/ns/time"); os.IsNotExist(err) {
+		t.Skip("kernel without time namespaces")
+	}
+	if admin, err := hasCapability("/proc/self/status", capSysAdmin); err != nil || admin {
+		t.Skip("the agent refuses to enter a workload with CAP_SYS_ADMIN")
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	pid := os.Getpid()
+	log := logrus.NewEntry(logrus.New())
+	run := func(restored bool, clock int64) {
+		t.Helper()
+		want := "no"
+		if restored {
+			want = "yes"
+		}
+		probe := `#!/bin/sh
+seen=no
+for arg in "$@"; do
+  case "$arg" in
+    --time=*) [ "${arg#--time=}" -ef /proc/self/ns/time ] || exit 81; seen=yes ;;
+    --root=*|--wd=*) [ -d "${arg#*=}" ] || exit 82 ;;
+  esac
+done
+[ "$seen" = ` + want + ` ] || exit 83
+echo "thawed all pids"
+`
+		if err := os.WriteFile(filepath.Join(dir, "nsenter"), []byte(probe), 0o700); err != nil { //nolint:gosec // private executable stand-in for nsenter
+			t.Fatal(err)
+		}
+		var err error
+		if restored {
+			target, targetErr := restoredGPUTarget(hostProcBase(), pid)
+			if targetErr != nil {
+				t.Fatal(targetErr)
+			}
+			_, err = gpushareResumeWithGPUsOf(t.Context(), target, pid, []int{7}, "", "", false, 0, clock, log)
+		} else {
+			err = gpushareResume(t.Context(), pid, []int{7}, "", "", 0, log)
+		}
+		if err != nil {
+			t.Errorf("restored=%v clock=%d: %v", restored, clock, err)
+		}
+	}
+	run(false, 0)
+	run(true, 0)
+	run(true, 123)
 }

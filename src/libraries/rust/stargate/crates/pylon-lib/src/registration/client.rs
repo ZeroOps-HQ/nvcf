@@ -17,15 +17,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::stream::{FuturesUnordered, StreamExt};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use stargate_runtime::{OwnedTask, TASK_SHUTDOWN_TIMEOUT};
+use stargate_runtime::OwnedTask;
 
-use crate::drain::{DrainRecorder, DrainSummary};
+use crate::drain::{DrainRecorder, DrainSummary, OpenTunnels};
 use crate::stats::StartupReadiness;
 
-use super::discovery::run_watch_stargate_discovery;
+use super::discovery::{WatchDiscoveryConfig, run_watch_stargate_discovery};
 use super::grpc_endpoint::StargateGrpcEndpoint;
 use super::router_stream::run_router_registration_stream;
 use super::topology::RegistrationRouterTopology;
@@ -41,14 +42,14 @@ async fn run_registration_session(
     let (router_topology_tx, router_topology_rx) =
         watch::channel(RegistrationRouterTopology::default());
     let watch_seeds = config.watch_seeds.clone();
-    let grpc_tls_ca_cert_pem = config.grpc_tls_ca_cert_pem.clone();
+    let watch_config = WatchDiscoveryConfig {
+        cluster_id: config.cluster_id.clone(),
+        grpc_tls_ca_cert_pem: config.grpc_tls_ca_cert_pem.clone(),
+        idle_timeout: config.watch_idle_timeout,
+        metrics: config.forwarding.metrics.clone(),
+    };
     let watch_task = OwnedTask::spawn_child("watch stargate discovery", &stop, move |watch_stop| {
-        run_watch_stargate_discovery(
-            watch_seeds,
-            grpc_tls_ca_cert_pem,
-            router_topology_tx,
-            watch_stop,
-        )
+        run_watch_stargate_discovery(watch_seeds, watch_config, router_topology_tx, watch_stop)
     });
 
     let registration_task =
@@ -73,6 +74,10 @@ async fn run_registration_supervisor(
     stop: CancellationToken,
 ) {
     let mut per_router_tasks: HashMap<StargateGrpcEndpoint, OwnedTask> = HashMap::new();
+    // A retired router's stream drains its reverse tunnel for up to the drain
+    // deadline. The drains run alongside the loop, so topology changes are
+    // still followed, and each one leaves the set when it finishes.
+    let mut retired_drains = FuturesUnordered::new();
 
     loop {
         if stop.is_cancelled() {
@@ -84,9 +89,8 @@ async fn run_registration_supervisor(
             .published_routers()
             .cloned()
             .unwrap_or_default();
-        let retired_tasks = per_router_tasks
+        let retired_routers = per_router_tasks
             .extract_if(|router, _| !desired_routers.contains(router))
-            .map(|(_, task)| task)
             .collect::<Vec<_>>();
 
         for router in &desired_routers {
@@ -103,24 +107,60 @@ async fn run_registration_supervisor(
                 per_router_tasks.insert(router.clone(), task);
             }
         }
-        // Retired streams drain their reverse tunnels, so register with new
-        // routers first.
-        OwnedTask::shutdown_all(retired_tasks, TASK_SHUTDOWN_TIMEOUT).await;
+        // Streams to new routers start before the retired ones begin draining.
+        for (router, task) in retired_routers {
+            retired_drains.push(drain_retired_router(router, task, config.clone()));
+        }
 
         let finished = tokio::select! {
             _ = stop.cancelled() => true,
             changed = router_topology_rx.changed() => changed.is_err(),
+            Some(()) = retired_drains.next() => false,
         };
         if finished {
             break;
         }
     }
 
-    OwnedTask::shutdown_all(
+    // Shutdown also waits for retired routers that are still draining.
+    let current_drain = OwnedTask::shutdown_all(
         per_router_tasks.into_values().collect(),
         config.shutdown_drain_timeout,
-    )
-    .await;
+    );
+    tokio::join!(current_drain, retired_drains.collect::<()>());
+}
+
+/// Stops a retired router's stream, which drains that router's reverse tunnel,
+/// and logs how the drain ended.
+async fn drain_retired_router(
+    router: StargateGrpcEndpoint,
+    task: OwnedTask,
+    config: Arc<RegistrationSessionConfig>,
+) {
+    let started = tokio::time::Instant::now();
+    let drain_timeout = config.shutdown_drain_timeout;
+    let completed = task.shutdown(drain_timeout).await;
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let drain_timeout_ms = u64::try_from(drain_timeout.as_millis()).unwrap_or(u64::MAX);
+    if completed {
+        tracing::info!(
+            endpoint = %router,
+            cluster_id = %config.cluster_id,
+            outcome = "completed",
+            duration_ms,
+            drain_timeout_ms,
+            "retired router drain finished"
+        );
+    } else {
+        tracing::warn!(
+            endpoint = %router,
+            cluster_id = %config.cluster_id,
+            outcome = "timed_out",
+            duration_ms,
+            drain_timeout_ms,
+            "retired router drain finished"
+        );
+    }
 }
 
 #[derive(Default)]
@@ -131,6 +171,8 @@ pub struct InferenceServerRegistrationClient {
     drain: Option<Arc<DrainRecorder>>,
     /// The drain of a session that stopped on its own, kept for `shutdown`.
     exited_drain: Option<DrainSummary>,
+    /// Reverse tunnels that the drain closes when it ends.
+    open_tunnels: Option<Arc<OpenTunnels>>,
     /// Marked ready once a router can reach this server.
     readiness: Option<StartupReadiness>,
 }
@@ -152,15 +194,33 @@ impl InferenceServerRegistrationClient {
     /// returns what the drain did so that the caller can log it. If the
     /// session already stopped on its own, it returns that session's drain.
     pub async fn shutdown(&mut self) -> Option<DrainSummary> {
-        let Some(running) = self.running.take() else {
-            return self.exited_drain.take();
-        };
-        let drain = self.drain.take();
-        if let Some(drain) = &drain {
-            drain.start();
+        match self.running.take() {
+            Some(running) => {
+                let drain = self.drain.take();
+                if let Some(drain) = &drain {
+                    drain.start();
+                }
+                running.shutdown(self.drain_timeout).await;
+                drain.and_then(|drain| drain.summary())
+            }
+            None => self.exited_drain.take(),
         }
-        running.shutdown(self.drain_timeout).await;
-        drain?.summary()
+    }
+
+    /// Closes the reverse tunnels that a timed-out drain left open, so routers
+    /// end the requests still on them now instead of at their tunnel idle
+    /// timeout. It waits one close linger first, then up to 1 s for the
+    /// closes to reach the routers; Pylon runs it alongside its other shutdown
+    /// steps, after `shutdown`.
+    pub async fn close_open_tunnels(&self) {
+        if let Some(open_tunnels) = &self.open_tunnels {
+            open_tunnels
+                .close_all(
+                    super::REVERSE_TUNNEL_CLOSE_LINGER,
+                    super::TUNNEL_CLOSE_FLUSH_TIMEOUT,
+                )
+                .await;
+        }
     }
 
     pub async fn wait_for_exit(&mut self) -> std::result::Result<(), tokio::task::JoinError> {
@@ -184,6 +244,9 @@ impl InferenceServerRegistrationClient {
                 config.shutdown_drain_timeout,
             ))
         });
+        self.open_tunnels = config
+            .reverse_tunnel
+            .then(|| Arc::clone(config.forwarding.runtime_state.open_tunnels()));
         let session_drain = self.drain.clone();
         self.running = Some(OwnedTask::spawn("registration session", move |stop| {
             run_registration_session(config, session_drain, stop)
@@ -259,6 +322,7 @@ mod tests {
             drain_timeout,
             drain: Some(drain),
             exited_drain: None,
+            open_tunnels: None,
             readiness: None,
         };
 

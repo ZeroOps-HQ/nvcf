@@ -39,7 +39,9 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
 // PrepareOverlayRequest is the body of POST /v1/restore/overlay.
@@ -68,47 +70,47 @@ type PrepareOverlayResponse struct {
 func (a *Agent) prepareRestoreOverlayHandler(w http.ResponseWriter, r *http.Request) {
 	var req PrepareOverlayRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, fmt.Sprintf("decode body: %v", err), http.StatusBadRequest)
+		failErr(w, http.StatusBadRequest, err, codeRequestInvalid)
 		return
 	}
 	if req.PodUID == "" || req.Volume.MountPath == "" {
-		http.Error(w, "podUID and volume.mountPath are required", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("podUID and volume.mountPath are required"))
 		return
 	}
 
 	lower, err := a.resolveOverlayLowerDir(r.Context(), req)
 	if err != nil {
 		a.log.WithError(err).WithField("req", req).Warn("resolve overlay lower")
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		failErr(w, http.StatusBadRequest, err, codeRequestInvalid)
 		return
 	}
 	if why := a.overlayScopeMismatch(r.Context(), req.PodUID, a.overlayCaptureHash(req, lower)); why != "" {
 		a.log.WithFields(logrus.Fields{"pod": req.PodUID, "reason": why}).Warn("restore overlay refused")
-		http.Error(w, "restore overlay refused: "+why, http.StatusForbidden)
+		fail(w, http.StatusForbidden, codeForbidden, report.Msg("restore overlay refused: the capture is not of this pod's scope"))
 		return
 	}
 	// Peer-routed / init-container restores reach overlay.Prepare here
 	// rather than via the in-process PrepareOverlay, so prewarm must hook
 	// this path too. Idempotent per lowerdir, so a double-call is a no-op.
 	a.prewarmLowerDirAsync(lower)
-	mp, err := a.overlay.Prepare(req.PodUID, lower, req.Volume.MountPath)
+	mp, err := a.overlay.prepare(req.PodUID, lower, req.Volume.MountPath, a.overlayCaptureHash(req, lower))
 	if err != nil {
 		a.log.WithError(err).WithField("req", req).Warn("prepare overlay")
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
-	respondJSON(w, http.StatusOK, PrepareOverlayResponse{Mountpoint: mp})
+	respondJSON(w, false, PrepareOverlayResponse{Mountpoint: mp})
 }
 
 func (a *Agent) cleanupRestoreOverlayHandler(w http.ResponseWriter, r *http.Request) {
 	podUID := mux.Vars(r)["pod-uid"]
 	if podUID == "" {
-		http.Error(w, "pod-uid is required", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("pod-uid is required"))
 		return
 	}
 	if err := a.overlay.Cleanup(podUID); err != nil {
 		a.log.WithError(err).WithField("podUID", podUID).Warn("cleanup overlay")
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -261,13 +263,16 @@ func (a *Agent) PrepareOverlay(podUID, captureHash string, vol checkpointstore.V
 	if err != nil {
 		return "", err
 	}
+	if why := a.overlayScopeMismatch(ctx, podUID, captureHash); why != "" {
+		return "", fmt.Errorf("%w: %s", webhook.ErrRestoreScope, why)
+	}
 	// Kick off page-cache prewarm of the rox-backed tree (async,
 	// idempotent per lowerdir). The rox is mounted once per node and
 	// every fan-out pod's overlay uses a lowerdir into it, so one warm
 	// accelerates the engine's mmap weight-load for all of them. Never
 	// blocks admission. See prewarm.go.
 	a.prewarmLowerDirAsync(lower)
-	return a.overlay.Prepare(podUID, lower, vol.MountPath)
+	return a.overlay.prepare(podUID, lower, vol.MountPath, captureHash)
 }
 
 // prepareOverlayViaPeer POSTs to the target node's agent at
@@ -298,11 +303,14 @@ func (a *Agent) prepareOverlayViaPeer(targetNode, podUID, captureHash string, vo
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := peerHTTPClient.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("POST %s: %w", peerURL, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusForbidden {
+		return "", fmt.Errorf("%w by peer %s", webhook.ErrRestoreScope, peerURL)
+	}
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return "", fmt.Errorf("peer agent %s: %s: %s", peerURL, resp.Status, b)
@@ -346,9 +354,14 @@ func (a *Agent) CleanupOverlayForPod(podUID string) error {
 // resolver mirrors).
 var _ = checkpointstore.ErrNotFound
 
-func respondJSON(w http.ResponseWriter, code int, body any) {
+// respondJSON replies with body, 200 OK or, when accepted, 202 Accepted.
+func respondJSON(w http.ResponseWriter, accepted bool, body any) {
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(code)
+	if accepted {
+		w.WriteHeader(http.StatusAccepted)
+	} else {
+		w.WriteHeader(http.StatusOK)
+	}
 	_ = json.NewEncoder(w).Encode(body)
 }
 

@@ -1243,6 +1243,18 @@ buffered limit, counted once per request. The `size` label is the declared
 40 MiB body counts only as `le_64MiB`. All label combinations are emitted at
 zero on startup. Shadow replays are not counted.
 
+`nvcf_vanity_gateway_upstream_held_writes_total` counts writes to an upstream
+connection whose reset error the gateway held, so that it could still read an
+answer the upstream sent before the reset
+([golang/go#11745](https://github.com/golang/go/issues/11745)). The `reason`
+label says what came first: `read_end` when the gateway read to the end of what
+the upstream sent, or `close` when it closed the connection before that, as it
+does once the answer's body has been read or closed, or when the request ends.
+`nvcf_vanity_gateway_upstream_held_writes_active` is the number of writes held
+now. Every hold is released when its request ends, if not before, so the gauge
+returns to zero once traffic has drained. A value that stays above zero then
+points to a write that was never released. All series start at zero.
+
 `nvcf_ai_api_gateway_private_model_lookups_total` counts private model access
 lookups. The `result` label is `authorized`, `unauthenticated`, `forbidden`,
 `unavailable`, or `limited`. The `cached` label is `true` for cache hits. A
@@ -1319,6 +1331,27 @@ unchanged. Existing queries that aggregate client metrics by all labels will
 see separate call-kind and error-source series. The same labels are also
 recorded on `http_client_request_body_size_bytes`, so queries that aggregate
 that metric by all labels will see extra series too.
+
+### Upstream response body timing
+
+The client histogram stops when upstream response headers arrive. A
+non-streamed response gets them only after the whole answer, and an upstream
+can open a stream with headers and keep-alive comments before its first event.
+Two histograms time the body instead. They carry the client histogram's labels
+and add `error_type` only as listed:
+
+- `nvcf_vanity_gateway_upstream_response_complete_seconds` ends at the end of
+  the body. `error_type` is `aborted` or `read_error` when the body was closed
+  before EOF.
+- `nvcf_vanity_gateway_upstream_first_event_seconds` covers uncompressed
+  `text/event-stream` responses only. It ends when the first event with a
+  `data` field is complete, at the blank line that ends it, so comment lines
+  such as `: ping` do not count. `error_type` is `canceled` when the request
+  was canceled, as when the caller went away, or `timeout` when the request
+  deadline passed, even if an event arrived after that. Otherwise a stream
+  that ends before one is still recorded, with `read_error` when the upstream
+  body failed, `aborted` when the gateway closed it early, or `no_data` when
+  the upstream ended it.
 
 ### Request duration boundaries
 

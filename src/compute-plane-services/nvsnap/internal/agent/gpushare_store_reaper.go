@@ -54,10 +54,16 @@ func (a *Agent) reapNode(ctx context.Context, now time.Time) {
 	a.recordBundleDigest(ctx)
 	a.reapGPUShareStores(pods.Items, now)
 	a.reapCheckpoints(ctx, pods.Items, now)
+	if a.localCaptures != nil {
+		a.reapDeferredRetirements(ctx)
+	}
 	a.reapBundleVersions(pods.Items, now)
 	a.syncCompanionTools()
 	if criuIsDefault() {
 		a.criuRestorer().resolveAbandonedVerifies(ctx, now)
+		// After the pod list: an entry past its grace whose pod is not in
+		// it is a pod gone (restored_watch_entries.go).
+		a.criuRestorer().sweepRestoredWatches(ctx, pods.Items, now)
 	}
 }
 

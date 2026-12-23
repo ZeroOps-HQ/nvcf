@@ -36,6 +36,18 @@ two cases:
 - As a heartbeat when nothing has been sent for `--min-update-interval-ms`
   (default `1000`). Stargate uses this interval for registration liveness.
 
+Each update is a full snapshot, so a Stargate that falls behind gets the next
+snapshot instead of every update. Pylon reconnects a registration stream that
+gets no ack for `--registration-ack-timeout-ms` (default `60000`). A new stream
+for an inference server replaces its registration once the old stream has sent
+nothing for three heartbeat intervals, at least one second, even if the old
+stream was never closed. This needs both streams to carry the same routing key,
+which Stargate takes from the stream's credentials, and the old stream to have
+sent its heartbeat interval in the `x-stargate-registration-heartbeat-ms`
+request metadata. Otherwise, or while the old stream still sends updates,
+Stargate rejects a second stream with the same `inference_server_id` with
+`ALREADY_EXISTS`.
+
 Stargate routes on the most recent update plus its own pending reservations.
 Change-driven updates keep that view within the coalescing window and network
 delay of the backend's actual load, instead of up to one heartbeat behind.
