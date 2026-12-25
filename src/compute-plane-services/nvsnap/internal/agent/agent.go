@@ -147,6 +147,14 @@ type Config struct {
 	// See prewarm.go.
 	Prewarm bool
 
+	// L2FetchWorkers bounds file copies from a mounted L2 checkpoint.
+	// Zero keeps the environment setting or its default.
+	L2FetchWorkers int
+
+	// ReplayEmptyDirLimit applies to each emptyDir outside the replay
+	// allowlist. Nil keeps the environment fallback. Zero is a real limit.
+	ReplayEmptyDirLimit *int64
+
 	// RootfsCapture is the optional rootfs-only capture loop config. Off
 	// by default; opt in per node via cmd flags. See rootfsonly_integration.go.
 	RootfsCapture RootfsCaptureConfig
@@ -372,6 +380,8 @@ type Agent struct {
 	// tenantScans bounds the tenant log scans in flight and keeps a run's
 	// scan for the next reader of the same run (tenant_text.go).
 	tenantScans tenantScanState
+	// Bound the queue of Ready events waiting for a tenant scan.
+	startupPending atomic.Int32
 
 	// identityDisabledSeen holds the identity records admission found
 	// with identity restore off, each counted once (identityRecordVisible).
@@ -566,6 +576,23 @@ type Agent struct {
 	prewarmed sync.Map
 }
 
+// PeerFetchConcurrency reports the shared limit for requests to peers.
+func PeerFetchConcurrency() int { return peerFetchConcurrency }
+
+// ConfigurePeerFetchConcurrency applies the daemon's override once, before
+// the first agent, client request or worker. All peers use this transport.
+func ConfigurePeerFetchConcurrency(workers int) {
+	configurePeerFetch.Do(func() {
+		if workers > 0 {
+			peerFetchConcurrency = workers
+			peerTransport.MaxIdleConns = 2 * workers
+			peerTransport.MaxIdleConnsPerHost = 2 * workers
+		}
+	})
+}
+
+var configurePeerFetch sync.Once
+
 // newAgentLogger is the agent's logger. Every entry is redacted
 // (internal/redact) before any hook or the formatter sees it: a log field
 // can hold a workload's log, or an error naming a signed URL.
@@ -731,7 +758,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	router := a.newRouter()
 
 	// Node-local model cache: its peer routes and its controller.
-	a.startNodeModelCache(ctx, router)
+	a.startNodeModelCache(ctx, router, buildKubeClient)
 
 	a.server = &http.Server{
 		Addr:              a.config.ListenAddr,
