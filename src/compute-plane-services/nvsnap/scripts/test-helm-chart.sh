@@ -8,7 +8,8 @@
 # nvsnap.io/gpucheckpoints, causing /api/v1/checkpoints to 500 on the
 # deployed server.
 #
-# Self-contained — needs only `helm` on PATH; no cluster connection.
+# Uses Helm, its downloaded chart dependencies and Python 3 with PyYAML.
+# All renders run locally without a cluster connection.
 # Exit 0 = all checks pass. Any failure exits non-zero.
 
 set -euo pipefail
@@ -29,11 +30,8 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 BASE=(--set agent.dataRoot=/var/lib/kubelet/nvsnap)
 pass() { echo "PASS: $*"; }
 
-# NOTE: helm lint currently fails on this chart due to missing
-# dependency declarations in Chart.yaml (jaeger, cert-manager,
-# gpu-operator are referenced as subcharts but not declared as deps).
-# Pre-existing on main; tracked separately. Skip lint until that's
-# fixed so this regression test isn't held hostage by an unrelated bug.
+python3 "$SCRIPT_DIR/test-helm-images.py" || fail "dependency image inventory and overrides"
+pass "bundled image settings, hooks, profiles and registry overrides"
 
 # 1. helm template renders without error
 RENDER=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}") \
@@ -153,6 +151,39 @@ if alerts != want:
     sys.exit("nvsnap-health alerts %s, want %s" % (alerts, want))
 ' || fail "nvsnap-health PrometheusRule is wrong"
 pass "health alerts always render as PrometheusRule nvsnap-health beside nvsnap"
+
+# An image-only rollback must not see new flags unless an operator opts in.
+if grep -Eq -- '--(peer-fetch-concurrency|l2-fetch-workers|treecopy-workers|replay-emptydir-max-bytes|prewarm|allow-whole-rootfs)=' <<<"$RENDER"; then
+  fail "unset agent tuning overrides the binary defaults"
+fi
+TUNED=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" \
+  --set agent.peerFetchConcurrency=1 --set agent.l2FetchWorkers=256 \
+  --set agent.treecopyWorkers=7 --set agent.replayEmptyDirMaxBytes=0 \
+  --set agent.prewarm=false --set agent.allowWholeRootfs=false)
+for flag in peer-fetch-concurrency=1 l2-fetch-workers=256 treecopy-workers=7 replay-emptydir-max-bytes=0 prewarm=false allow-whole-rootfs=false; do
+  grep -Fq -- "- --$flag" <<<"$TUNED" || fail "agent lost --$flag"
+done
+MAX_BYTES=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" -f - <<'YAML'
+agent:
+  replayEmptyDirMaxBytes: 9007199254740991
+  treecopyWorkers: null
+YAML
+)
+grep -Fq -- '- --replay-emptydir-max-bytes=9007199254740991' <<<"$MAX_BYTES" || fail "agent lost byte precision"
+if grep -Fq -- '--treecopy-workers=' <<<"$MAX_BYTES"; then
+  fail "null treecopyWorkers overrode the agent default"
+fi
+for invalid in peerFetchConcurrency=0 peerFetchConcurrency=257 l2FetchWorkers=-1 l2FetchWorkers=3.5 prewarm=no allowWholeRootfs=1 \
+  treecopyWorkers=0 treecopyWorkers=257 replayEmptyDirMaxBytes=-1 replayEmptyDirMaxBytes=1.5 \
+  replayEmptyDirMaxBytes=true replayEmptyDirMaxBytes=9007199254740992 replayEmptyDirMaxBytes=9223372036854775808; do
+  if helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" --set "agent.$invalid" >/dev/null 2>&1; then
+    fail "agent accepted $invalid"
+  fi
+done
+if helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" --set-string agent.replayEmptyDirMaxBytes=4 >/dev/null 2>&1; then
+  fail "agent accepted a string byte limit"
+fi
+pass "agent worker counts, replay byte limit and boolean settings"
 
 # 2. ClusterRole 'nvsnap-server' has the nvsnap.io rule block (nvsnap#54)
 # Split the rendered output on '---\n' (YAML doc separators), then

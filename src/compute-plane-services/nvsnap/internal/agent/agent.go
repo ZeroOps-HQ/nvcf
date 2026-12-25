@@ -147,6 +147,14 @@ type Config struct {
 	// See prewarm.go.
 	Prewarm bool
 
+	// L2FetchWorkers bounds file copies from a mounted L2 checkpoint.
+	// Zero keeps the environment setting or its default.
+	L2FetchWorkers int
+
+	// ReplayEmptyDirLimit applies to each emptyDir outside the replay
+	// allowlist. Nil keeps the environment fallback. Zero is a real limit.
+	ReplayEmptyDirLimit *int64
+
 	// RootfsCapture is the optional rootfs-only capture loop config. Off
 	// by default; opt in per node via cmd flags. See rootfsonly_integration.go.
 	RootfsCapture RootfsCaptureConfig
@@ -567,6 +575,23 @@ type Agent struct {
 	// rox mount triggers exactly one sequential prewarm. See prewarm.go.
 	prewarmed sync.Map
 }
+
+// PeerFetchConcurrency reports the shared limit for requests to peers.
+func PeerFetchConcurrency() int { return peerFetchConcurrency }
+
+// ConfigurePeerFetchConcurrency applies the daemon's override once, before
+// the first agent, client request or worker. All peers use this transport.
+func ConfigurePeerFetchConcurrency(workers int) {
+	configurePeerFetch.Do(func() {
+		if workers > 0 {
+			peerFetchConcurrency = workers
+			peerTransport.MaxIdleConns = 2 * workers
+			peerTransport.MaxIdleConnsPerHost = 2 * workers
+		}
+	})
+}
+
+var configurePeerFetch sync.Once
 
 // newAgentLogger is the agent's logger. Every entry is redacted
 // (internal/redact) before any hook or the formatter sees it: a log field
