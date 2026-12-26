@@ -133,6 +133,8 @@ type Config struct {
 	// agent API. Sourced from a Secret rather than a flag so it does not
 	// land in the pod spec or in `ps` output. Empty disables the check.
 	AuthToken string
+	// SecretEnvKey is dedicated to comparing Secret-backed inputs across deployments.
+	SecretEnvKey []byte `json:"-"`
 	// AuthMode is disabled (default), permissive, or required. See auth.go
 	// for why the rollout needs a permissive state.
 	AuthMode   AuthMode
@@ -827,6 +829,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			HolderPullSecrets: l2PullSecrets(a.config.L2),
 			Copier:            NewAgentCopier("/host", a.log.WithField("subsys", "modelvolume.copy")),
 			Cache:             a.cacheVolume,
+			podEvent:          a.podEvent,
 			RefreshDisabled:   a.config.ModelVolume.RefreshDisabled,
 			RefreshCooldown:   a.config.ModelVolume.RefreshCooldown,
 			Log:               a.log.WithField("subsys", "modelvolume"),
@@ -1386,6 +1389,7 @@ func (a *Agent) listCheckpointFilesHandler(w http.ResponseWriter, r *http.Reques
 func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request) {
 	id := mux.Vars(r)["id"]
 	checkpointDir := filepath.Join(a.config.CheckpointDir, id)
+	stable := peerReadGuard(a.config.CheckpointDir, id)
 	if _, err := os.Stat(checkpointDir); os.IsNotExist(err) {
 		fail(w, http.StatusNotFound, codeNotFound, report.Msg("checkpoint not found"))
 		return
@@ -1418,6 +1422,15 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 	private := a.config.privateIDs()
+
+	var nonce string
+	if !cachedir {
+		var err error
+		if nonce, err = readCaptureNonce(checkpointDir); err != nil {
+			fail(w, http.StatusConflict, codeConflict, report.Msg("capture nonce unavailable"))
+			return
+		}
+	}
 
 	type manifestFile struct {
 		Path  string `json:"path"`
@@ -1457,6 +1470,10 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
+	if !stable() {
+		fail(w, http.StatusConflict, codeConflict, report.Msg("checkpoint fetch in progress or changed during read"))
+		return
+	}
 	if cachedir {
 		afterCachedirListed(id)
 		// The listing is of one generation only if it is the same after
@@ -1465,6 +1482,9 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 			fail(w, http.StatusConflict, codeConflict, report.Msg("the capture changed while it was listed"))
 			return
 		}
+	} else if after, err := readCaptureNonce(checkpointDir); err != nil || after != nonce {
+		fail(w, http.StatusConflict, codeConflict, report.Msg("the capture changed while it was listed"))
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1476,6 +1496,8 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 	}
 	if cachedir {
 		out["generation"] = generation
+	} else if nonce != "" {
+		out["capture_nonce"] = nonce
 	}
 	_ = json.NewEncoder(w).Encode(out)
 }
@@ -1582,6 +1604,7 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 	}
 
 	checkpointDir := filepath.Join(a.config.CheckpointDir, id)
+	stable := peerReadGuard(a.config.CheckpointDir, id)
 
 	// Validate checkpoint exists
 	if _, err := os.Stat(checkpointDir); os.IsNotExist(err) {
@@ -1628,6 +1651,17 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 		fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
 		return
 	}
+	// Older clients do not pin the request. Always identify this
+	// capture in the response so new clients can reject an ID reuse.
+	var nonce string
+	if generation == "" {
+		want := r.Header.Get(captureNonceHeader)
+		nonce, err = readCaptureNonce(checkpointDir)
+		if err != nil || (want != "" && nonce != want) {
+			fail(w, http.StatusConflict, codeConflict, report.Msg("not the capture asked for"))
+			return
+		}
+	}
 	info, err := os.Stat(targetFile)
 	if err != nil {
 		fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
@@ -1649,17 +1683,27 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 	defer func() { _ = f.Close() }()
+	if !stable() {
+		fail(w, http.StatusConflict, codeConflict, report.Msg("checkpoint fetch in progress or changed during read"))
+		return
+	}
 	if generation != "" {
 		afterCachedirFileOpened(id)
 		if g, gerr := cachedirGeneration(checkpointDir); gerr != nil || g != generation {
 			fail(w, http.StatusConflict, codeConflict, report.Msg("the capture changed while the file was opened"))
 			return
 		}
-		// What is served is what was opened.
-		if info, err = f.Stat(); err != nil {
-			fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
-			return
-		}
+	} else if after, nonceErr := readCaptureNonce(checkpointDir); nonceErr != nil || after != nonce {
+		fail(w, http.StatusConflict, codeConflict, report.Msg("the capture changed while the file was opened"))
+		return
+	}
+	// What is served is what was opened.
+	if info, err = f.Stat(); err != nil {
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
+		return
+	}
+	if nonce != "" {
+		w.Header().Set(captureNonceHeader, nonce)
 	}
 	// Content type based on extension. Most CRIU images are
 	// application/octet-stream; small textual files get text/plain so
