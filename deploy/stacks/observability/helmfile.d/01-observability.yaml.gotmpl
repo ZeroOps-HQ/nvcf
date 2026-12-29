@@ -189,7 +189,20 @@ tag: {{ . | toString | quote }}
 {{- end }}
 {{- end }}
 
+{{- $opentelemetryOperatorChartPath := dig "opentelemetryOperator" "chartPath" "" .Values }}
+{{- $prometheusOperatorCrdsChartPath := dig "prometheusOperatorCrds" "chartPath" "" .Values }}
+{{- $victoriaMetricsChartPath := dig "victoriaMetrics" "chartPath" "" .Values }}
+{{- range $name, $chartPath := dict
+      "opentelemetryOperator.chartPath" $opentelemetryOperatorChartPath
+      "prometheusOperatorCrds.chartPath" $prometheusOperatorCrdsChartPath
+      "victoriaMetrics.chartPath" $victoriaMetricsChartPath }}
+{{- if not (kindIs "string" $chartPath) }}
+{{- fail (printf "%s must be a string" $name) }}
+{{- end }}
+{{- end }}
+
 repositories:
+  {{- if not $opentelemetryOperatorChartPath }}
   - name: open-telemetry
     url: {{ $opentelemetryOperatorRepositoryURL | quote }}
     {{- if $opentelemetryOperatorRepositoryOCI }}
@@ -201,6 +214,8 @@ repositories:
     {{- with dig "opentelemetryOperator" "chartRepository" "password" "" .Values }}
     password: {{ . | quote }}
     {{- end }}
+  {{- end }}
+  {{- if not $prometheusOperatorCrdsChartPath }}
   - name: prometheus-community
     url: {{ $prometheusOperatorCrdsRepositoryURL | quote }}
     {{- if $prometheusOperatorCrdsRepositoryOCI }}
@@ -212,6 +227,8 @@ repositories:
     {{- with dig "prometheusOperatorCrds" "chartRepository" "password" "" .Values }}
     password: {{ . | quote }}
     {{- end }}
+  {{- end }}
+  {{- if not $victoriaMetricsChartPath }}
   - name: victoria-metrics
     url: {{ $victoriaMetricsRepositoryURL | quote }}
     {{- if $victoriaMetricsRepositoryOCI }}
@@ -223,6 +240,7 @@ repositories:
     {{- with dig "victoriaMetrics" "chartRepository" "password" "" .Values }}
     password: {{ . | quote }}
     {{- end }}
+  {{- end }}
   - name: nvcf
 {{- if $helmSourceURL }}
     url: {{ $helmSourceURL | quote }}
@@ -250,8 +268,10 @@ releases:
 
   {{- if $prometheusOperatorCrdsEnabled }}
   - name: prometheus-operator-crds
-    chart: prometheus-community/prometheus-operator-crds
+    chart: {{ $prometheusOperatorCrdsChartPath | default "prometheus-community/prometheus-operator-crds" | quote }}
+    {{- if not $prometheusOperatorCrdsChartPath }}
     version: {{ dig "prometheusOperatorCrds" "version" "31.0.1" .Values | quote }}
+    {{- end }}
     namespace: {{ dig "prometheusOperatorCrds" "namespace" $observabilityNamespace .Values }}
     values:
       - {{- toYaml (dig "prometheusOperatorCrds" "values" dict .Values) | nindent 8 }}
@@ -261,8 +281,10 @@ releases:
 
   {{- if $opentelemetryOperatorEnabled }}
   - name: opentelemetry-operator
-    chart: open-telemetry/opentelemetry-operator
+    chart: {{ $opentelemetryOperatorChartPath | default "open-telemetry/opentelemetry-operator" | quote }}
+    {{- if not $opentelemetryOperatorChartPath }}
     version: {{ dig "opentelemetryOperator" "version" "0.122.0" .Values | quote }}
+    {{- end }}
     namespace: {{ dig "opentelemetryOperator" "namespace" $observabilityNamespace .Values }}
     {{- if $prometheusOperatorCrdsEnabled }}
     needs:
@@ -297,8 +319,10 @@ releases:
 
   {{- if $victoriaMetricsEnabled }}
   - name: victoria-metrics
-    chart: victoria-metrics/victoria-metrics-single
+    chart: {{ $victoriaMetricsChartPath | default "victoria-metrics/victoria-metrics-single" | quote }}
+    {{- if not $victoriaMetricsChartPath }}
     version: {{ dig "victoriaMetrics" "version" "0.45.0" .Values | quote }}
+    {{- end }}
     namespace: {{ $victoriaMetricsNamespace }}
     {{- if $prometheusOperatorCrdsEnabled }}
     needs:
